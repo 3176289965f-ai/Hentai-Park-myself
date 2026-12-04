@@ -1,0 +1,126 @@
+{
+  "apiVersion": 2,
+  "name": "Xiang 的成人漫画源（Hentai-Park）",
+  "sources": [
+    {
+      "apiVersion": 2,
+      "description": "韩漫：搜索、分类浏览、详情与章节阅读",
+      "key": "wuzhe",
+      "minAppVersion": "0.9.2",
+      "name": "无遮韩漫",
+      "sha256": "cc84f0b964a90f9f87a282a2452c4250f2a9eac95009e717174a732509e5f333",
+      "url": "https://cdn.jsdelivr.net/gh/3176289965f-ai/Hentai-Park-myself@main/custom-sources/wuzhe-park.js",
+      "version": "1.0.0"
+    },
+    {
+      "apiVersion": 2,
+      "description": "英文韩漫：分类浏览、搜索、详情与章节阅读",
+      "key": "manhua18",
+      "minAppVersion": "0.9.2",
+      "name": "MANHUA18",
+      "sha256": "ac1760d6fd80b5399d89c64f4a5a329ae525fd24167fd50321ff839be0b79a04",
+      "url": "https://cdn.jsdelivr.net/gh/3176289965f-ai/Hentai-Park-myself@main/custom-sources/manhua18-park.js",
+      "version": "1.0.0"
+    },
+    {
+      "apiVersion": 2,
+      "description": "韩漫/日漫：首页推荐、搜索、详情与章节阅读",
+      "key": "manwa",
+      "minAppVersion": "0.9.2",
+      "name": "漫蛙",
+      "sha256": "cbf6366b70f0fcfb2f3342bf5a4e2bc9655ac3b7dc6b8286a0df8cd90bb8e952",
+      "url": "https://cdn.jsdelivr.net/gh/3176289965f-ai/Hentai-Park-myself@main/custom-sources/manwa-park.js",
+      "version": "1.0.0"
+    },
+    {
+      "apiVersion": 2,
+      "description": "韩漫：最新更新、搜索、详情与章节阅读",
+      "key": "niaoniao",
+      "minAppVersion": "0.9.2",
+      "name": "鸟鸟韩漫",
+      "sha256": "4e8618dcd62f00f95e9d1191b75d283fe47d9067a987d8e0eb3e6ea765d01658",
+      "url": "https://cdn.jsdelivr.net/gh/3176289965f-ai/Hentai-Park-myself@main/custom-sources/niaoniao-park.js",
+      "version": "1.0.0"
+    },
+    {
+      "apiVersion": 2,
+      "description": "漫画：首页推荐、搜索、详情与章节阅读",
+      "key": "suan_nai",
+      "minAppVersion": "0.9.2",
+      "name": "酸奶漫画",
+      "sha256": "f49804b627f940e990bb05d36365b6c2c13aaffe23ed88477f37c6803d0bf4d0",
+      "url": "https://cdn.jsdelivr.net/gh/3176289965f-ai/Hentai-Park-myself@main/custom-sources/suan_nai-park.js",
+      "version": "1.0.0"
+    },
+    {
+      "apiVersion": 2,
+      "description": "H漫聚合：搜索、分类浏览、详情与章节阅读",
+      "key": "hcomic",
+      "minAppVersion": "0.9.2",
+      "name": "H-Comic",
+      "sha256": "5ac07a73887c9c3f4283a8e93b184b80d1ce39a2c42c3c3217c9925734eb2de0",
+      "url": "https://cdn.jsdelivr.net/gh/3176289965f-ai/Hentai-Park-myself@main/custom-sources/hcomic-park.js",
+      "version": "1.0.0"
+    },
+    {
+      "apiVersion": 2,
+      "description": "JComic：搜索、分类浏览、详情与章节阅读",
+      "key": "jcomic",
+      "minAppVersion": "0.9.2",
+      "name": "jcomic.net",
+      "sha256": "1f6abf5a8c647d469d5cf3f3ae256ce3a17b22075f3ce738512d89480ded59c0",
+      "url": "https://cdn.jsdelivr.net/gh/3176289965f-ai/Hentai-Park-myself@main/custom-sources/jcomic-park.js",
+      "version": "1.0.0"
+    },
+    {
+      "apiVersion": 2,
+      "description": "热辣漫画（CopyManga 系 API）：搜索、排行、详情与章节阅读",
+      "key": "hot_manga",
+      "minAppVersion": "0.9.2",
+      "name": "热辣漫画",
+      "sha256": "3810357dffc51565fc964412dc97bc58d40f1cc5d314123441d687209b63545b",
+      "url": "https://cdn.jsdelivr.net/gh/3176289965f-ai/Hentai-Park-myself@main/custom-sources/hot_manga-park.js",
+      "version": "1.0.0"
+    },
+    {
+      "apiVersion": 2,
+      "description": "韩漫：搜索、分类浏览、最新更新、排行榜、详情与章节阅读",
+      "key": "mxs",
+      "minAppVersion": "0.9.2",
+      "name": "漫小肆",
+      "sha256": "8c70d94658078eab4cbc71d4f0ec52045e2cc5588e4307fd995713f2a91b1d3a",
+      "url": "https://cdn.jsdelivr.net/gh/3176289965f-ai/Hentai-Park-myself@main/custom-sources/mxs-park.js",
+      "version": "1.0.0"
+    },
+    {
+      "apiVersion": 2,
+      "description": "hitomi.la 本子：最新、中文、排行、标签搜索、详情与全本阅读",
+      "key": "hitomi",
+      "minAppVersion": "0.9.2",
+      "name": "hitomi.la",
+      "sha256": "1a2eb810b0f74f386ecf8caedcf0fd3c3cc22117b54543006229b0cd2804f18d",
+      "url": "https://cdn.jsdelivr.net/gh/3176289965f-ai/Hentai-Park-myself@main/custom-sources/hitomi-park.js",
+      "version": "1.0.0"
+    },
+    {
+      "apiVersion": 2,
+      "description": "韩漫 / 耽美漫画：分类浏览、搜索、详情与章节阅读（图片为 AES 加密，App 内暂无法直接显示）",
+      "key": "manwaba",
+      "minAppVersion": "0.9.2",
+      "name": "漫蛙吧",
+      "sha256": "2e0493a0bf59c0d64309166aaf4f15baa5782479dcdd3faa36db0db01b50c0b7",
+      "url": "https://cdn.jsdelivr.net/gh/3176289965f-ai/Hentai-Park-myself@main/custom-sources/manwaba-park.js",
+      "version": "1.0.0"
+    },
+    {
+      "apiVersion": 2,
+      "description": "18漫画（18mh.net）：日韩 H 漫、单本、同人：分类浏览、搜索、详情与章节阅读",
+      "key": "mh18",
+      "minAppVersion": "0.9.2",
+      "name": "18漫画",
+      "sha256": "7141870fa5b18516c21d527290a5200247953098fd4bb96b614f9436cf299fcd",
+      "url": "https://cdn.jsdelivr.net/gh/3176289965f-ai/Hentai-Park-myself@main/custom-sources/mh18-park.js",
+      "version": "1.0.0"
+    }
+  ]
+}
