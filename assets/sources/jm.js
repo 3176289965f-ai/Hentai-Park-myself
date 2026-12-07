@@ -38,8 +38,7 @@ Park.register({
   idPattern: '^(?:[Jj][Mm])?(\\d{3,9})$',
   idExample: 'JM350234',
   imageHeaders: {
-    'X-Requested-With': 'com.example.app',
-    Referer: 'https://localhost/',
+    Referer: 'https://18comic.vip/',
   },
 
   settings: [

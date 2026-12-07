@@ -26,7 +26,7 @@ On iPadOS 15 or later, use the same IPA as on iPhone. See the [iPhone section](#
 
 ## macOS
 
-The native macOS client is still a prototype. The current release has no macOS installer.
+The universal preview ZIP for macOS 12 and later supports Apple silicon and Intel. It is ad hoc signed and has not been notarized by Apple.
 
 ## Windows
 

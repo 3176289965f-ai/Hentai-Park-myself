@@ -26,7 +26,7 @@ iPadOS 15 以上可試用，與 iPhone 共用 IPA。簽署方式、背景工作�
 
 ## macOS
 
-macOS 原生用戶端仍在原型驗證階段，目前的發布頁還沒有 macOS 安裝套件。
+macOS 12 及以上可試用通用 ZIP，支援 Apple 晶片與 Intel。體驗套件採用臨時簽署，尚未通過 Apple 公證。
 
 ## Windows
 

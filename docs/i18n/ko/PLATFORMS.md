@@ -26,7 +26,7 @@ iPadOS 15 이상에서는 iPhone과 같은 IPA를 사용할 수 있습니다. �
 
 ## macOS
 
-macOS 네이티브 앱은 아직 시제품을 검증하는 단계입니다. 현재 릴리스에는 macOS 설치 파일이 없습니다.
+macOS 12 이상에서는 Apple Silicon과 Intel을 지원하는 범용 ZIP을 사용해 볼 수 있습니다. 미리보기 패키지는 임시 서명되었으며 Apple 공증을 받지 않았습니다.
 
 ## Windows
 

@@ -36,7 +36,7 @@ iPadOS 15 及以上可试用，与 iPhone 共用 IPA。安装签名、后台任�
 
 ## macOS
 
-macOS 原生客户端还在原型验证阶段，当前发布页暂无 macOS 安装包。
+macOS 12 及以上可试用通用 ZIP，支持 Apple 芯片与 Intel。体验包采用临时签名，尚未通过 Apple 公证。
 
 ## Windows
 

@@ -26,7 +26,7 @@ En iPadOS 15 o posterior se puede probar el mismo IPA que en iPhone. Consulta el
 
 ## macOS
 
-El cliente nativo de macOS sigue en fase de prototipo. La versión publicada no incluye instalador para macOS.
+El ZIP universal de vista previa para macOS 12 o posterior admite Apple silicon e Intel. Cuenta con firma ad hoc y aún no tiene la certificación de Apple.
 
 ## Windows
 
