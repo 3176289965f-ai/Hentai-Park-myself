@@ -25,26 +25,13 @@ pub struct SiteCookie {
 }
 #[uniffi::export]
 impl SiteDocumentSession {
-    pub fn user_agent(&self)->Option<String> {self.0.user_agent()}
+    pub fn user_agent(&self) -> Option<String> {
+        self.0.user_agent()
+    }
     pub fn active(&self)->bool {self.0.active()}
     pub fn allows(&self,address:String)->bool {url::Url::parse(&address).is_ok_and(|u|self.0.allowed(&u))}
     pub fn for_webview(&self)->Result<Vec<SiteCookie>> {
         Ok(self.0.seed().map_err(|_|SourceFailure::Unavailable)?.into_iter().map(|(address,header)|SiteCookie{address,header}).collect())
-    }
-    pub fn active(&self) -> bool {
-        self.0.active()
-    }
-    pub fn allows(&self, address: String) -> bool {
-        url::Url::parse(&address).is_ok_and(|u| self.0.allowed(&u))
-    }
-    pub fn for_webview(&self) -> Result<Vec<SiteCookie>> {
-        Ok(self
-            .0
-            .seed()
-            .map_err(|_| SourceFailure::Unavailable)?
-            .into_iter()
-            .map(|(address, header)| SiteCookie { address, header })
-            .collect())
     }
     pub fn finish_verification(
         &self,
