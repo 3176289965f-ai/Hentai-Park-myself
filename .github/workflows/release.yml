@@ -156,8 +156,8 @@ jobs:
         with: {name: verified-distribution, path: test}
       - name: 发布已签收的原文件
         run: |
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" test/release/*
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" test/release/* --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$RELEASE_TAG" test/release/* --verify-tag --title "HentaiPark $RELEASE_TAG" --notes-file test/release-notes.md
+            gh release create "$RELEASE_TAG" test/release/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "HentaiPark $RELEASE_TAG" --notes-file test/release-notes.md
           fi
