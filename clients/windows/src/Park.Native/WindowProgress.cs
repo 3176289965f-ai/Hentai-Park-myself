@@ -35,16 +35,6 @@ public sealed class WindowProgress : IAsyncDisposable
         int pageLimit, string directory, string locale, CancellationToken cancellation = default) =>
         Run(request => store.ExportWindowsComic(source, work, chapters, format, pageLimit, directory, locale, request), cancellation);
 
-    public Task<NovelNote[]> NovelWorkNotesAsync(string source, string work, CancellationToken ct) =>
-        Run(_ => store.NovelWorkNotes(source, work), ct);
-
-    public Task ChangeNovelNoteAsync(ChapterKey chapter, NovelNote entry, long? expectedTime, bool remove, CancellationToken ct) =>
-        Run(_ => { store.ChangeNovelNote(chapter, entry, expectedTime, remove); return true; }, ct);
-
-    public Task<BundleContents> ReadBundleAsync(ChapterKey key, CancellationToken ct) => Run(_ => store.OfflineBundle(key), ct);
-    public Task<BundleFile> BundleAssetAsync(ChapterKey key, string id, CancellationToken ct) => Run(_ => store.BundleFile(key, id), ct);
-    public Task<VoiceCue[]> BundleCuesAsync(ChapterKey key, string id, CancellationToken ct) => Run(_ => store.OfflineSubtitles(key, id), ct);
-
     public Task<string> DictionaryInventoryAsync(CancellationToken ct) => Run(_ => store.DictionaryInventory(), ct);
     public Task<byte[]?> DictionaryAsync(string source, string locale, CancellationToken ct) =>
         Run(_ => store.InstalledDictionary(source, locale), ct);
@@ -89,11 +79,6 @@ public sealed class WindowProgress : IAsyncDisposable
     public Task<string> SaveSubscriptionAsync(string source, string dimension, string target, string label, CancellationToken ct) =>
         Run(_ => store.SaveHostSubscription(source, dimension, target, label), ct);
 
-    public Task<bool> EditSubscriptionAsync(string id, string source, string dimension, string target, string label, CancellationToken ct) =>
-        Run(_ => store.EditHostSubscription(id, source, dimension, target, label), ct);
-    public Task SetSubscriptionOptionAsync(string id, bool? check, bool? notify, CancellationToken ct) =>
-        Run(_ => { store.SetSubscriptionOption(id, check, notify); return true; }, ct);
-
     public Task<bool> CheckSubscriptionAsync(string id, long hours, bool force, SubscriptionReader reader, CancellationToken ct) =>
         Run(request => store.CheckHostSubscription(id, hours, force, reader, request), ct);
 
@@ -134,8 +119,6 @@ public sealed class WindowProgress : IAsyncDisposable
         Run(request=>store.CreateDesktopBackup(directory,timestamp,scope,library,settings,sources,registry,request),ct);
     public Task RestoreBackupAsync(string file,string registry,CancellationToken ct) =>
         Run(request=>{store.RestoreDesktopBackup(file,registry,request);return true;},ct);
-    public Task<string?> AutomaticBackupIfDueAsync(string directory,string timestamp,string registry,CancellationToken ct) =>
-        Run(request=>store.AutomaticDesktopBackupIfDue(directory,timestamp,registry,request),ct);
 
     private Task<T> Run<T>(Func<Request, T> action, CancellationToken token)
     {

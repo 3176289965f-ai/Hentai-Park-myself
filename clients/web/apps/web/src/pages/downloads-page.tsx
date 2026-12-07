@@ -1,8 +1,8 @@
-import { useContext, useEffect, useState, type CSSProperties } from 'react';
+import { useEffect, useState, type CSSProperties } from 'react';
 import { AdaptiveSheet, StatusMessage, confirmAction } from '@hentai-park/design-system';
 import { allPages, api, ApiError, request, requestErrorMessage, type DownloadTask } from '../api.js';
-import { CategoryCatalog, navigateClick } from '../app/app-context.js';
-import { categoryLabels, domainOrder, mediaLabels } from '../browse-ui.js';
+import { navigateClick } from '../app/app-context.js';
+import { mediaLabels } from '../browse-ui.js';
 import { DownloadExtras, ImportComic } from '../data-controls.js';
 import { CoverImage } from '../cover-image.js';
 import { CategoryEditor } from '../collection-controls.js';
@@ -124,15 +124,12 @@ export function DownloadsPage({ navigate }: { navigate: (url: string) => void })
 
   const params = new URLSearchParams(window.location.search);
   const query = params.get('q') ?? '';
-  const domain = params.get('domain') ?? '';
-  const category = params.get('category') ?? '';
-  const categories = useContext(CategoryCatalog);
   const kind = params.get('kind') ?? '';
   const status = params.get('status') ?? '';
   const source = params.get('source') ?? '';
   function exportUrl(site: string, work: string, format: 'pdf' | 'cbz', split?: string | null) {
     const url = new URL(api.workExportUrl(site, work, format), window.location.origin);
-    for (const key of ['status', 'kind', 'q', 'source', 'domain', 'category']) {
+    for (const key of ['status', 'kind', 'q', 'source']) {
       const value = params.get(key);
       if (value) url.searchParams.set(key, value);
     }
@@ -144,7 +141,7 @@ export function DownloadsPage({ navigate }: { navigate: (url: string) => void })
   const exportFormat = params.get('exportFormat');
   const exportRetry = exportSource && exportWork && (exportFormat === 'pdf' || exportFormat === 'cbz')
     ? exportUrl(exportSource, exportWork, exportFormat, params.get('pagesPerFile')) : undefined;
-  useEffect(() => setSelectedTasks([]), [query, kind, status, source, domain, category]);
+  useEffect(() => setSelectedTasks([]), [query, kind, status, source]);
 
   const filter = (name: string, value: string) => {
     const next = new URLSearchParams(window.location.search);
@@ -156,8 +153,6 @@ export function DownloadsPage({ navigate }: { navigate: (url: string) => void })
   const visible = items.filter(
     (item) =>
       (!query || [item.workTitle, item.chapterTitle, item.workId].join(' ').toLocaleLowerCase().includes(query.toLocaleLowerCase())) &&
-      (!domain || item.contentDomain === domain) &&
-      (!category || (category === '~' ? item.categoryIds?.length === 0 : item.categoryIds?.includes(category))) &&
       (!kind || item.mediaKind === kind) &&
       (!status || item.status === status) &&
       (!source || item.source === source),
@@ -320,21 +315,6 @@ export function DownloadsPage({ navigate }: { navigate: (url: string) => void })
         <label>
           {t('搜索')}
           <input aria-label={t('搜索')} value={query} onChange={(event) => filter('q', event.target.value)} />
-        </label>
-        <label>
-          {t('全部域')}
-          <select value={domain} onChange={event => filter('domain', event.target.value)}>
-            <option value="">{t('全部')}</option>
-            {domainOrder.map(value => <option key={value} value={value}>{t(categoryLabels[value])}</option>)}
-          </select>
-        </label>
-        <label>
-          {t('全部分类')}
-          <select value={category} onChange={event => filter('category', event.target.value)}>
-            <option value="">{t('全部')}</option>
-            <option value="~">{t('默认')}</option>
-            {categories.items.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-          </select>
         </label>
         <label>
           {t('媒体类型')}

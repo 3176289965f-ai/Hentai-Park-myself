@@ -2145,5 +2145,7 @@
   "已找到 {count} 条视频": "Se encontraron {count} vídeos",
   "播放全部": "Reproducir todo",
   "更新列表": "Actualizar lista",
-  "保存失败": "No se pudo guardar"
+  "保存失败": "No se pudo guardar",
+  "内容分类": "Clasificación de contenidos",
+  "已读章节": "Capítulos leídos"
 }

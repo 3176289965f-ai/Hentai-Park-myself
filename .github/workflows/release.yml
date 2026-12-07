@@ -1,5 +1,7 @@
-name: Android Compose Release
+name: 全平台发布
 on:
+  push:
+    branches: ['codex/release-*']
   workflow_dispatch:
     inputs:
       action:
@@ -21,21 +23,33 @@ on:
 permissions:
   contents: read
 jobs:
-  android:
-    if: inputs.action == 'build'
+  checks:
+    if: github.event_name == 'push' || inputs.action == 'build'
+    uses: ./.github/workflows/check.yml
+  native:
+    if: github.event_name == 'push' || inputs.action == 'build'
     uses: ./.github/workflows/build.yml
     with:
-      matrix: '{"include":[{"platform":"android","os":"ubuntu-24.04","arch":"arm64-armv7-x64"}]}'
+      matrix: '{"include":[{"platform":"android","os":"ubuntu-24.04","arch":"arm64-armv7-x64"},{"platform":"apple","os":"macos-15","arch":"universal"}]}'
       release: true
     secrets: inherit
-  publish:
+  windows:
+    if: github.event_name == 'push' || inputs.action == 'build'
+    uses: ./.github/workflows/windows-release.yml
+    secrets: inherit
+  web-build:
+    if: github.event_name == 'push' || inputs.action == 'build'
+    uses: ./.github/workflows/web-docker.yml
+    with:
+      publish: false
+  verify:
     if: inputs.action == 'publish' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     environment: release
-    concurrency: android-publish-${{ github.ref }}
+    concurrency: native-publish-${{ github.ref }}
     permissions:
       actions: read
-      contents: write
+      contents: read
     env:
       GH_TOKEN: ${{ github.token }}
       RUN: ${{ inputs.run }}
@@ -53,9 +67,12 @@ jobs:
           [[ "$RUN" =~ ^[0-9]+$ ]]
           revision=$(git rev-parse HEAD)
           git merge-base --is-ancestor "$revision" origin/main
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" | jq -e --arg rev "$revision"             '.head_sha == $rev and .path == ".github/workflows/release.yml" and .event == "workflow_dispatch" and .conclusion == "success"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" | jq -e --arg rev "$revision"             '.head_sha == $rev and .path == ".github/workflows/release.yml" and (.event == "workflow_dispatch" or .event == "push") and .conclusion == "success"'
           node tools/platform_build.mjs metadata
           gh run download "$RUN" --name distribution-android --dir test/release
+          gh run download "$RUN" --name distribution-apple --dir test/apple
+          gh run download "$RUN" --name distribution-windows-x64 --dir test/windows
+          gh run download "$RUN" --name distribution-windows-arm64 --dir test/windows
       - name: 核对三份已验 APK 和正式签名
         env:
           VERSION: ${{ steps.meta.outputs.version }}
@@ -84,6 +101,42 @@ jobs:
       - name: 发布已签收的原文件
         run: |
           node tools/platform_build.mjs notes docs/RELEASE_NOTES.md
+          (cd test/apple && sha256sum --check --strict -- *.sha256)
+          (cd test/windows && sha256sum --check --strict -- *.sha256)
+          test "$(find test/apple -maxdepth 1 -name '*.ipa' | wc -l)" -eq 1
+          test "$(find test/apple -maxdepth 1 -name '*-macos-*.zip' | wc -l)" -eq 1
+          for arch in x64 arm64; do
+            compgen -G "test/windows/*-windows-$arch-setup*.exe"
+            compgen -G "test/windows/*-windows-$arch-portable*.zip"
+          done
+          mv test/apple/* test/windows/* test/release/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-distribution
+          path: |
+            test/release/*
+            test/release-notes.md
+          if-no-files-found: error
+          retention-days: 1
+  web-publish:
+    needs: verify
+    uses: ./.github/workflows/web-docker.yml
+    with:
+      publish: true
+    secrets: inherit
+  publish:
+    needs: [verify, web-publish]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: verified-distribution, path: test}
+      - name: 发布已签收的原文件
+        run: |
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" test/release/*
           else

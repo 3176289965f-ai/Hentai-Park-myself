@@ -50,8 +50,11 @@ public sealed class ParkHttpService : IDisposable
         IReadOnlyList<string> declaredDomains,
         string networkMode,
         JsonElement options,
-        CancellationToken ct)
+        CancellationToken ct, bool replay = false)
     {
+        using var session = CancellationTokenSource.CreateLinkedTokenSource(ct, _cookies.Session(partition));
+        ct = session.Token;
+        ct.ThrowIfCancellationRequested();
         var rawUrl = options.TryGetProperty("url", out var uEl) ? uEl.GetString() : null;
         if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out var targetUri) ||
             (targetUri.Scheme != Uri.UriSchemeHttps && targetUri.Scheme != Uri.UriSchemeHttp) ||
@@ -95,7 +98,7 @@ public sealed class ParkHttpService : IDisposable
         var isSafeRetryable = (methodStr is "GET" or "HEAD" && bodyBytes is null) ||
                               (methodStr == "POST" && readOnlyPost && bodyBytes is not null && !options.TryGetProperty("bodyBase64", out _) && !options.TryGetProperty("multipart", out _));
 
-        var maxAttempts = isSafeRetryable ? 3 : 1;
+        var maxAttempts = isSafeRetryable && !replay ? 3 : 1;
         Exception? lastFailure = null;
 
         for (var attempt = 1; attempt <= maxAttempts; attempt++)
@@ -104,7 +107,7 @@ public sealed class ParkHttpService : IDisposable
             {
                 var res = await ExecuteWithRedirectGuardAsync(
                     partition, declaredDomains, targetUri, methodStr, customHeaders, bodyBytes, contentType,
-                    followRedirects, responseType, timeoutMs, pinnedConnectIp, ct).ConfigureAwait(false);
+                    followRedirects, responseType, timeoutMs, pinnedConnectIp, ct, replay).ConfigureAwait(false);
 
                 if (isSafeRetryable && attempt < maxAttempts && res.Status is 502 or 503 or 504)
                 {
@@ -113,7 +116,7 @@ public sealed class ParkHttpService : IDisposable
                 }
 
                 // Auto browser fallback on Cloudflare / 403 / 429 for HTTPS same-domain bodyless GET/HEAD
-                if (networkMode == "auto" &&
+                if (!replay && networkMode == "auto" &&
                     followRedirects &&
                     pinnedConnectIp is null &&
                     methodStr is "GET" or "HEAD" &&
@@ -151,7 +154,7 @@ public sealed class ParkHttpService : IDisposable
         string responseType,
         int timeoutMs,
         IPAddress? connectAddress,
-        CancellationToken outerCt)
+        CancellationToken outerCt, bool replay)
     {
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(outerCt);
         timeoutCts.CancelAfter(timeoutMs);
@@ -162,9 +165,6 @@ public sealed class ParkHttpService : IDisposable
         var currentHeaders = new Dictionary<string, string>(initialHeaders, StringComparer.OrdinalIgnoreCase);
         var currentBody = initialBody;
         var currentContentType = initialContentType;
-        if (currentHeaders.TryGetValue("Content-Type", out var declaredType) &&
-            MediaTypeHeaderValue.TryParse(declaredType, out var parsedType))
-            currentContentType = parsedType.ToString();
         var crossedOrigin = false;
 
         HttpMessageInvoker? oneShotInvoker = null;
@@ -236,6 +236,7 @@ public sealed class ParkHttpService : IDisposable
 
                 using (resp)
                 {
+                    ct.ThrowIfCancellationRequested();
                     if (!crossedOrigin &&
                         PublicAddressValidator.HostInDomains(currentUri.Host, declaredDomains) &&
                         resp.Headers.TryGetValues("Set-Cookie", out var setCookies))
@@ -254,6 +255,7 @@ public sealed class ParkHttpService : IDisposable
                             throw new SourceError("BLOCKED", "访问受限");
 
                         var sameOrigin = Uri.Compare(currentUri, nextUri, UriComponents.SchemeAndServer, UriFormat.SafeUnescaped, StringComparison.OrdinalIgnoreCase) == 0;
+                        if (replay && !sameOrigin) throw new SourceError("BLOCKED", "访问受限");
                         if (!sameOrigin) crossedOrigin = true;
 
                         if (code == 303 && currentMethod != "HEAD")
@@ -312,12 +314,17 @@ public sealed class ParkHttpService : IDisposable
         Uri uri,
         IReadOnlyDictionary<string, string>? headers,
         int maxBytes,
-        CancellationToken ct,
-        IReadOnlyList<string>? allowedDomains = null)
+        CancellationToken ct, bool followRedirects = true)
     {
-        if (uri.Scheme != Uri.UriSchemeHttps || !string.IsNullOrEmpty(uri.UserInfo) || (!uri.IsDefaultPort && uri.Port != 443))
-            throw new SourceError("BLOCKED", "仅允许公网 HTTPS 443 媒体地址");
+        using var response = await OpenMediaAsync(HttpMethod.Get, uri, headers, ct, followRedirects).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+            throw new SourceError("HTTP", "站点返回 HTTP {status}", new Dictionary<string, string> { ["status"] = ((int)response.StatusCode).ToString() }, status: (int)response.StatusCode);
+        return await ReadBoundedBytesAsync(response.Content, maxBytes, ct).ConfigureAwait(false);
+    }
 
+    internal async Task<HttpResponseMessage> OpenMediaAsync(HttpMethod method, Uri uri,
+        IReadOnlyDictionary<string, string>? headers, CancellationToken ct, bool followRedirects = true)
+    {
         var currentUri = uri;
         var currentHeaders = headers is not null
             ? new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase)
@@ -325,18 +332,20 @@ public sealed class ParkHttpService : IDisposable
 
         for (var hop = 0; hop <= 5; hop++)
         {
-            if (allowedDomains != null && (currentUri.Port != 443 || !PublicAddressValidator.HostInDomains(currentUri.Host, allowedDomains)))
-                throw new SourceError("BLOCKED", "重定向地址不被允许");
+            if (currentUri.Scheme != Uri.UriSchemeHttps || !string.IsNullOrEmpty(currentUri.UserInfo) || currentUri.Port != 443)
+                throw new SourceError("BLOCKED", "仅允许公网 HTTPS 443 媒体地址");
             var invoker = GetOrCreateSharedInvoker();
-            using var req = new HttpRequestMessage(HttpMethod.Get, currentUri);
+            using var req = new HttpRequestMessage(method, currentUri);
             req.Headers.TryAddWithoutValidation("User-Agent", DefaultUserAgent);
             foreach (var (k, v) in currentHeaders)
                 req.Headers.TryAddWithoutValidation(k, v);
 
-            using var resp = await invoker.SendAsync(req, ct).ConfigureAwait(false);
+            var resp = await invoker.SendAsync(req, ct).ConfigureAwait(false);
             var code = (int)resp.StatusCode;
             if (code is 301 or 302 or 303 or 307 or 308 && resp.Headers.Location is { } loc)
             {
+                resp.Dispose();
+                if (!followRedirects) throw new SourceError("BLOCKED", "重定向地址不被允许");
                 var next = loc.IsAbsoluteUri ? loc : new Uri(currentUri, loc);
                 if (next.Scheme != Uri.UriSchemeHttps || !string.IsNullOrEmpty(next.UserInfo))
                     throw new SourceError("BLOCKED", "重定向地址不被允许");
@@ -352,10 +361,7 @@ public sealed class ParkHttpService : IDisposable
                 continue;
             }
 
-            if (code is < 200 or >= 300)
-                throw new SourceError("HTTP", "站点返回 HTTP {status}", new Dictionary<string, string> { ["status"] = code.ToString() }, status: code);
-
-            return await ReadBoundedBytesAsync(resp.Content, maxBytes, ct).ConfigureAwait(false);
+            return resp;
         }
         throw new SourceError("NETWORK", "重定向次数过多");
     }

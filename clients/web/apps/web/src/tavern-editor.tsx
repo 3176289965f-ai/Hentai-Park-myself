@@ -61,7 +61,6 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
   const [recovered, setRecovered] = useState(false);
   const [message, setMessage] = useState('');
   const [portrait, setPortrait] = useState<string>();
-  const [beforeVersion, setBeforeVersion] = useState<{data: Row; portrait?: string}>();
   const draftKey = JSON.stringify([asset.assetId ?? asset.kind, asset.version ?? 0]);
   const initial = useRef(draft);
   const latest = useRef({ draft, portrait });
@@ -95,40 +94,23 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
     };
   }, [draftKey, incognito]);
   useEffect(() => {
-    if (privateSession.current || beforeVersion || committed.current || (draft === initial.current && !portrait)) return;
+    if (privateSession.current || committed.current || (draft === initial.current && !portrait)) return;
     void writeDraft(draftKey, { data: draft, portrait }).catch(() => setMessage(t('草稿保存不可用')));
-  }, [draftKey, draft, portrait, incognito, beforeVersion]);
+  }, [draftKey, draft, portrait, incognito]);
   async function pickPortrait(file: File) {
     if (file.size > 12 * 1024 * 1024) {
       setMessage(t('文件不能超过12MiB。'));
       return;
     }
     setSaving(true);
-    try {
-      const header = new DataView(await file.slice(0, 24).arrayBuffer());
-      if (header.byteLength < 24 || header.getUint32(0) !== 0x89504e47 || header.getUint32(4) !== 0x0d0a1a0a ||
-          header.getUint32(12) !== 0x49484452 || header.getUint32(16) * header.getUint32(20) > 40_000_000) {
-        throw new Error();
-      }
-      const url = URL.createObjectURL(file);
-      try {
-        const image = new Image();
-        image.src = url;
-        await image.decode();
-      } finally { URL.revokeObjectURL(url); }
-      const value = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result).split(',')[1]);
-        reader.onerror = () => reject(reader.error);
-        reader.readAsDataURL(file);
-      });
-      setPortrait(value);
+    const reader = new FileReader();
+    reader.onloadend = () => setSaving(false);
+    reader.onload = () => {
+      setPortrait(String(reader.result).split(',')[1]);
       setMessage('');
-    } catch {
-      setMessage(t('导入失败，请检查文件格式'));
-    } finally {
-      setSaving(false);
-    }
+    };
+    reader.onerror = () => setMessage(t('请求未能完成。'));
+    reader.readAsDataURL(file);
   }
   const card = (draft.data ?? draft) as Row;
   const entriesValue =
@@ -347,7 +329,7 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
   return (
     <section className="detail-secondary tavern-editor">
       <h4>{asset.kind === 'lorebook' ? t('编辑世界书') : t('编辑角色卡')}</h4>
-      {recovered && !beforeVersion && (
+      {recovered && (
         <div className="action-row" role="status">
           {t('已恢复编辑草稿')}
           <button
@@ -372,10 +354,7 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
           </button>
         </div>
       )}
-      {beforeVersion && <button className="chip" disabled={saving} onClick={() => {
-        setDraft(beforeVersion.data); setPortrait(beforeVersion.portrait); setBeforeVersion(undefined);
-      }}>{t('返回')}</button>}
-      {!!asset.assetId && !beforeVersion && !privateSession.current && (
+      {!!asset.assetId && (
         <details
           onToggle={(e) => {
             if (e.currentTarget.open && !history) void loadHistory();
@@ -397,7 +376,6 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
                 <button
                   className="chip"
                   onClick={() => {
-                    setBeforeVersion({ data: draft, portrait });
                     setDraft(structuredClone(item.data));
                     setProposal(undefined);
                     setRevision(undefined);

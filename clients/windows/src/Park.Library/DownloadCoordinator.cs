@@ -53,9 +53,9 @@ public sealed partial class DownloadCoordinator
     private readonly Lock _lock = new();
     private readonly List<DownloadTaskItem> _tasks = [];
     private readonly Dictionary<string, string> _invalid = new(StringComparer.Ordinal);
-    private IReadOnlyList<StoredCollection> _storedCollections = [];
-    public sealed record StoredCollection(string Media, WorkItem Work, DownloadStatus Status, IReadOnlyList<ChapterInfo> Available, ChapterInfo? Next);
-    public IReadOnlyList<StoredCollection> StoredCollections { get { lock (_lock) return _storedCollections; } }
+    private IReadOnlyList<StoredMovie> _movies = [];
+    public sealed record StoredMovie(WorkItem Work, DownloadStatus Status, IReadOnlyList<ChapterInfo> Available, ChapterInfo? Next);
+    public IReadOnlyList<StoredMovie> StoredMovies { get { lock (_lock) return _movies; } }
     private readonly SemaphoreSlim _recovering = new(1, 1);
     private readonly HashSet<string> _activeSites = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _activeTasksPerSite = new(StringComparer.Ordinal);
@@ -79,12 +79,12 @@ public sealed partial class DownloadCoordinator
     public Task<string> ExportEpisodeAsync(WorkItem work, ChapterInfo chapter, string directory, CancellationToken cancellation) =>
         _db.Progress.ExportVideoEpisodeAsync(new(work.Source, work.Id, chapter.Id), directory, cancellation);
 
-    public async Task ChooseEpisodeLineAsync(StoredCollection movie, ChapterInfo chapter, Park.Native.Bindings.VideoLines lines, uint index)
+    public async Task ChooseEpisodeLineAsync(StoredMovie movie, ChapterInfo chapter, Park.Native.Bindings.VideoLines lines, uint index)
     {
         await _db.Progress.ChooseEpisodeLineAsync(new(movie.Work.Source, movie.Work.Id, chapter.Id), lines, index).ConfigureAwait(false);
         // 共享事务将待重试状态改为排队，运行中的任务保留原状态。只更新此次操作的任务。
         lock (_lock)
-            _storedCollections = _storedCollections.Select(m => m == movie && m.Status != DownloadStatus.Running
+            _movies = _movies.Select(m => m == movie && m.Status != DownloadStatus.Running
                 ? m with { Status = DownloadStatus.Queued } : m).ToArray();
         TasksChanged?.Invoke();
     }
@@ -96,7 +96,7 @@ public sealed partial class DownloadCoordinator
 
     private static DownloadTaskItem? ReadRecord(Microsoft.Data.Sqlite.SqliteDataReader row) => ReadRecord(row, out _);
 
-    private static DownloadTaskItem? ReadRecord(Microsoft.Data.Sqlite.SqliteDataReader row, out StoredCollection? movie)
+    private static DownloadTaskItem? ReadRecord(Microsoft.Data.Sqlite.SqliteDataReader row, out StoredMovie? movie)
     {
         movie = null;
         try
@@ -105,11 +105,11 @@ public sealed partial class DownloadCoordinator
             var source = row.GetString(1);
             using var doc = JsonDocument.Parse(row.GetString(2));
             var root = doc.RootElement;
-            if (root.TryGetProperty("media", out var media) && media.GetString() is "video" or "bundle" &&
+            if (root.TryGetProperty("media", out var media) && media.GetString() == "video" &&
                 root.TryGetProperty("item", out var item) && item.Deserialize<JsonObject>() is { } metadata &&
                 metadata["source"]?.ToString() == source)
             {
-                var stored = WorkItem.FromJson(source, metadata, media.GetString()!);
+                var stored = WorkItem.FromJson(source, metadata, "video");
                 if (stored.Id.Length == 0 || uid != $"{source}:{stored.Id}") return null;
                 var movieStatus = root.GetProperty("status").GetInt32();
                 if (movieStatus is < 0 or > 4) return null;
@@ -126,7 +126,7 @@ public sealed partial class DownloadCoordinator
                     else completed.ExceptWith(removed);
                 }
                 var next = removing || movieStatus == (int)DownloadStatus.Completed ? null : chapters.FirstOrDefault(c => !completed.Contains(c.Id));
-                movie = new StoredCollection(media.GetString()!, stored, (DownloadStatus)movieStatus, chapters.Where(c => completed.Contains(c.Id)).ToArray(), next);
+                movie = new StoredMovie(stored, (DownloadStatus)movieStatus, chapters.Where(c => completed.Contains(c.Id)).ToArray(), next);
                 return null;
             }
             if (root.GetProperty("work").Deserialize<System.Text.Json.Nodes.JsonObject>() is not { } workData) return null;
@@ -159,19 +159,19 @@ public sealed partial class DownloadCoordinator
             cmd.CommandText = "SELECT uid, source, json, dir, created_at FROM download_tasks ORDER BY created_at DESC;";
             var list = new List<DownloadTaskItem>();
             var damaged = new Dictionary<string, string>(StringComparer.Ordinal);
-            var storedCollections = new List<StoredCollection>();
+            var storedMovies = new List<StoredMovie>();
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await r.ReadAsync(ct).ConfigureAwait(false))
             {
                 if (ReadRecord(r, out var movie) is { } task) list.Add(task);
-                else if (movie is not null) storedCollections.Add(movie);
+                else if (movie is not null) storedMovies.Add(movie);
                 else damaged.Add(r.GetString(0), r.GetString(1));
             }
-            return (list, damaged, storedCollections);
+            return (list, damaged, storedMovies);
         }, ct).ConfigureAwait(false);
         lock (_lock)
         {
-            _storedCollections = movies.AsReadOnly();
+            _movies = movies.AsReadOnly();
             _tasks.Clear();
             _tasks.AddRange(loaded);
             _invalid.Clear();

@@ -262,26 +262,9 @@ function InteractionPanel({source,workId}:{source:string;workId:string}){const p
 export function ReaderNavigation({source,workId,chapterId,children}:{source:string;workId:string;chapterId:string;children?:ReactNode}){
  const directory=useRef<HTMLDialogElement>(null),directoryTrigger=useRef<HTMLButtonElement>(null),directoryTitle=useId();
  type Chapter={chapterId:string;title:string};type Navigation={previous:Chapter|null;next:Chapter|null;items:Chapter[];page:{nextCursor:string|null}};
- const [query,setQuery]=useState(''),[reverse,setReverse]=useState(false);
- const base='/api/v1/works/'+[source,workId].map(enc).join('/')+'/navigation/'+enc(chapterId);
- const list=base+'?'+new URLSearchParams({q:query.trim(),order:reverse?'desc':'asc'}).toString();
- const chapters=useContent<Navigation>(list),[extra,setExtra]=useState<Chapter[]>([]),[cursor,setCursor]=useState<string|null>();
- const [busy,setBusy]=useState(false),[error,setError]=useState(''),active=useRef<AbortController|undefined>(undefined);
- useEffect(()=>{setExtra([]);setCursor(undefined);setError('');setBusy(false);return()=>active.current?.abort();},[list]);
- const nextCursor=cursor===undefined?chapters.data?.page.nextCursor:cursor;
- async function more(){
-   if(!nextCursor||busy)return;
-   const c=new AbortController();active.current=c;setBusy(true);
-   try{
-     const result=await request<Navigation>(list+'&cursor='+enc(nextCursor),{signal:c.signal});
-     if(!c.signal.aborted){setExtra(prior=>[...prior,...result.items]);setCursor(result.page.nextCursor);setError('');}
-   }catch(error){if(!c.signal.aborted)setError(errorText(error));}
-   finally{if(!c.signal.aborted)setBusy(false);}
- }
+ const base='/api/v1/works/'+[source,workId].map(enc).join('/')+'/navigation/'+enc(chapterId),chapters=useContent<Navigation>(base),[extra,setExtra]=useState<Chapter[]>([]),[cursor,setCursor]=useState<string|null>(),[busy,setBusy]=useState(false),[error,setError]=useState(''),active=useRef<AbortController|undefined>(undefined);
+ useEffect(()=>{setExtra([]);setCursor(undefined);setError('');return()=>active.current?.abort();},[base]);
+ const nextCursor=cursor===undefined?chapters.data?.page.nextCursor:cursor,more=async()=>{if(!nextCursor)return;const c=new AbortController();active.current?.abort();active.current=c;setBusy(true);try{const result=await request<Navigation>(base+'?cursor='+enc(nextCursor),{signal:c.signal});if(!c.signal.aborted){setExtra(prior=>[...prior,...result.items]);setCursor(result.page.nextCursor);setError('');}}catch(error){if(!c.signal.aborted)setError(errorText(error));}finally{if(!c.signal.aborted)setBusy(false);}};
  const rows=[...(chapters.data?.items??[]),...extra],href=(id:string)=>(window.location.pathname.startsWith('/watch/')?'/watch/':'/read/')+[source,workId,id].map(enc).join('/');
- return <nav aria-label={t("阅读目录与章节")} className="reader-controls" style={{color:'inherit'}}>{chapters.data?.previous?<a className="chip navigation-link" href={href(chapters.data.previous.chapterId)}>{t("上一章")}</a>:<button className="chip" disabled>{t("上一章")}</button>}<button ref={directoryTrigger} type="button" className="chip" onClick={()=>directory.current?.showModal()}>{t("章节目录")}</button><dialog ref={directory} className="reader-directory-dialog" aria-labelledby={directoryTitle} onClose={()=>{setQuery('');setReverse(false);directoryTrigger.current?.focus();}}><header><h2 id={directoryTitle}>{t("章节目录")}</h2><button className="chip" type="button" onClick={()=>directory.current?.close()}>{t("关闭")}</button></header>
- <label>{t("搜索章节")}<input type="text" maxLength={512} value={query} onChange={e=>setQuery(e.target.value)}/></label>
- <button type="button" className="chip" aria-pressed={reverse} onClick={()=>setReverse(!reverse)}>{t("倒序")}</button>
- {chapters.data && !rows.length?<p role="status">{t("没有结果")}</p>:null}
- {chapters.error?<p role="status">{chapters.error}<button className="chip" onClick={chapters.retry}>{t("重试目录")}</button></p>:<ol>{rows.map(c=><li key={c.chapterId}><a href={href(c.chapterId)} aria-current={c.chapterId===chapterId?'page':undefined}>{c.title}</a></li>)}</ol>}{nextCursor?<button className="chip" disabled={busy} onClick={()=>void more()}>{t("继续读取目录")}</button>:null}{error?<p role="status">{error}</p>:null}</dialog>{chapters.data?.next?<a className="chip navigation-link" href={href(chapters.data.next.chapterId)}>{t("下一章")}</a>:<button className="chip" disabled>{t("下一章")}</button>}{children}</nav>;
+ return <nav aria-label={t("阅读目录与章节")} className="reader-controls" style={{color:'inherit'}}>{chapters.data?.previous?<a className="chip navigation-link" href={href(chapters.data.previous.chapterId)}>{t("上一章")}</a>:<button className="chip" disabled>{t("上一章")}</button>}<button ref={directoryTrigger} type="button" className="chip" onClick={()=>directory.current?.showModal()}>{t("章节目录")}</button><dialog ref={directory} className="reader-directory-dialog" aria-labelledby={directoryTitle} onClose={()=>directoryTrigger.current?.focus()}><header><h2 id={directoryTitle}>{t("章节目录")}</h2><button className="chip" type="button" onClick={()=>directory.current?.close()}>{t("关闭")}</button></header>{chapters.error?<p role="status">{chapters.error}<button className="chip" onClick={chapters.retry}>{t("重试目录")}</button></p>:<ol>{rows.map(c=><li key={c.chapterId}><a href={href(c.chapterId)} aria-current={c.chapterId===chapterId?'page':undefined}>{c.title}</a></li>)}</ol>}{nextCursor?<button className="chip" disabled={busy} onClick={()=>void more()}>{t("继续读取目录")}</button>:null}{error?<p role="status">{error}</p>:null}</dialog>{chapters.data?.next?<a className="chip navigation-link" href={href(chapters.data.next.chapterId)}>{t("下一章")}</a>:<button className="chip" disabled>{t("下一章")}</button>}{children}</nav>;
 }

@@ -6,58 +6,30 @@
 
 ## 环境与构建
 
-`lib/engine/access/` 不依赖 Flutter，集中维护页面识别、年龄确认、文档状态和输入校验。原生客户端由 `WebViewInteractionHost` 接入，核心按宿主能力选择输入方式。
+Android、Apple、Windows 和 Web 各自使用平台工具链，共享 Rust 核心、站点插件和数据契约。安装 Node.js 24.22.3、pnpm 10.33.2 与 Rust stable 后，在仓库根目录运行 `pnpm --dir clients/web install --frozen-lockfile`。
 
-Android 的 `android/build.gradle.kts` 在构建副本中让带游戏标记的 WebView 在插件初始化前绑定作品 Profile，加载前再校验实际 Profile；不支持或绑定失败时拒绝运行。依赖升级改变创建流程时构建明确失败，需要重新核对绑定时序。此步骤不修改 Pub 缓存。
+### Android 手机和平板
 
-
-
-
-
-
-- 工具链：Flutter 3.47.7（Dart 3.13.5）、JDK 17、Node.js 22。CI 固定这个 Flutter 版本。
-- WebView 使用 beta 依赖，用于现有的浏览器桥能力；升级前必须验证 Cookie 分区、验证页和媒体传输。`flutter_tts` 仍使用外部 Kotlin 插件，升级 Flutter 前要核对插件的内置 Kotlin 支持。
-
-### Android SDK
-
-Flutter 的 `android-sdk` 与 `android/local.properties` 的 `sdk.dir` 都应指向包含 `platforms`、`build-tools`、`platform-tools`、`ndk` 的那一层，把 `<Android SDK 目录>` 换成本机实际路径：
+使用 JDK 17、Gradle 9.3.1、Android SDK 36 和 NDK 28.2.13676358。将 `ANDROID_HOME` 或 `clients/android/local.properties` 的 `sdk.dir` 指向包含 `platforms`、`build-tools`、`platform-tools` 和 `ndk` 的目录。
 
 ```powershell
-flutter config --android-sdk '<Android SDK 目录>'
-flutter doctor -v
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+gradle -p clients/android :app:assembleRelease
 ```
 
-`local.properties` 由 Flutter 构建按此配置重写，不提交。更换 SDK 后如果 Lint 使用旧缓存，执行 `:app:lintVitalAnalyzeRelease --rerun`，不要关闭检查规则。
+测试包可使用 `:app:assembleDebug -PparkAbis=x86_64`。正式签名读取 `android/key.properties` 中的 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`。构建保留原包名、数据目录和凭据存储；加密存储依赖的版本和摘要仍由 `pubspec.lock` 固定。
 
-### 构建
+### iPhone、iPad 与 macOS
 
-```powershell
-flutter pub get
-flutter build apk --release --split-per-abi
-```
-
-- 正式构建要求 `android/key.properties` 配置 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`，缺少就失败，不回退到 debug 签名。
-- 在模拟器上验证时可以构建 profile 包：`flutter build apk --profile --target-platform android-x64`。设备上已装更高的 versionCode 时，加 `--build-number` 指定一个更大的值来覆盖安装，以保留应用数据；不要为此修改 `pubspec.yaml` 的版本。
-
-### iOS 构建
-
-iOS 工程与 Android 共用 Flutter 业务代码及站点插件。最低运行版本为 iOS 15；iOS 构建使用 Xcode 27.2 或更高版本的 SDK、CocoaPods 与 Python 3。Windows 只能做 Dart 和构建脚本检查，不能验证 Swift 编译或真机表现。
+Apple 工程位于 `clients/apple`。在装有 Xcode 的 macOS 主机运行：
 
 ```sh
-flutter pub get
-flutter build ios --release --no-codesign
-node tools/platform_build.mjs package ios arm64
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin x86_64-apple-darwin
+python3 tools/build_apple_core.py
+bash tools/package_apple.sh
 ```
 
-未签名包输出到 `test/distribution/`，文件名为 `HentaiPark-<版本>-<构建号>-ios-arm64-unsigned.ipa`，内部为 `Payload/Runner.app`；同时输出 SHA-256。签名导出使用 `flutter build ipa --release --export-options-plist=<导出配置>`，设置 `IOS_SIGNED=true` 后运行同一打包命令，收集唯一的已签名 IPA。应用图标由 `tools/generate_icons.py` 与 Android 资源同时生成。
-
-调整 iOS 启动图时，在 Xcode 的 Runner → Assets.xcassets → LaunchImage 中替换相应倍率的图片，并保留资源清单中的文件名。
-
-项目显式使用 CocoaPods；`Podfile` 调用 `tools/ios_webview.py`，仅对 `Flutter/ephemeral/ParkWebView/` 构建副本与 Pods 源引用做适配。它在 WKWebView 初始化前，用游戏作品摘要绑定 iOS 17 的独立 `WKWebsiteDataStore`；加载业务地址之前再次校验真实标识，不支持或绑定失败就拒绝加载。网页播放器使用非持久存储，同样在加载前校验；离开页面或切后台时暂停全部框架内的媒体。依赖结构变化会使构建失败，不静默降级到共享存储。Pub 缓存不变。Flash 的请求拦截仍只在 Android 实现。
-
-iOS 下载通过有限的 `beginBackgroundTask` 延长收尾时间，到期通知 Dart 取消任务并保留断点；不声明无限后台传输。订阅使用 `BGAppRefreshTask`：主引擎存在时在原生任务时限内暂时允许后台请求，等待订阅检查结束才报告完成，到期取消本次检查；无主引擎时启动 `subscriptionBackgroundMain`。前台初始化前等待后台取消、写盘和数据库关闭，避免并发写会话与配置。系统调度不保证频率；仍需真机验证冷启动、恢复、超时与强制退出行为。
-
-应用锁复用 `local_auth`，iOS 只遮盖任务快照，不宣称防截屏；系统通知使用 `flutter_local_notifications`，权限由明确用户操作请求。音声使用系统音频会话及锁屏播放控制；不向锁屏展示作品标题。权限说明包含八种界面语言，酒馆密钥通过钥匙串保存。iOS 不使用 Android 原生媒体封装，HLS 下载保留经校验的播放清单和分段。原生播放器只访问带随机令牌的本地媒体会话，ATS 的 HTTP 例外仅允许 `127.0.0.1`，远端 TLS 校验保持开启。
+生成的 Swift 绑定、XCFramework 和内置资源供三个 Xcode 目标使用。真机 IPA 和通用 macOS ZIP 位于 `test/distribution/`，同时生成 SHA-256。iPhone 和 iPad 共用未签名 IPA。macOS 体验包使用临时签名。
 
 标签译文的数据来源、许可、词包格式及重建步骤见[词包维护说明](TAG_TRANSLATIONS.md)。
 
@@ -65,12 +37,11 @@ iOS 下载通过有限的 `beginBackgroundTask` 延长收尾时间，到期通�
 
 | 目录 | 内容 |
 | --- | --- |
-| `lib/core/` | 模型、设置、国际化（`localization.dart`、`plugin_copy.dart`）、应用锁、诊断 |
-| `lib/engine/` | 插件加载与运行时（`source_manager.dart` 及 `source_manager/` 下的各部分）、JS 引擎、网络、Cookie、隔离与原生桥 |
-| `lib/images/` | 图片解码、解密与缓存 |
-| `lib/library/` | 书库、下载、备份、迁移、`playback_resolver.dart`（“继续”打开什么） |
-| `lib/ui/kit/` | Flutter 设计令牌与组件；安卓用法见 [安卓设计准则](design/ANDROID.md) |
-| `lib/ui/` | 各页面：`home`、`library`、`history`、`settings`、`detail`、`reader`、`novel`、`video`、`search`… |
+| `clients/android/` | Compose 手机和平板应用 |
+| `clients/apple/` | SwiftUI iPhone、iPad 和 macOS 应用 |
+| `clients/windows/` | WinUI 3 应用 |
+| `clients/web/` | Web 前端、服务与容器配置 |
+| `native/` | 共享 Rust 核心、网络运行时、存储和平台绑定 |
 | `assets/sources/` | 站点插件，唯一的站点实现；`index.json` 是官方清单 |
 | `assets/runtime/park_runtime.js` | 插件运行时（应用与 Node 共用） |
 | `assets/i18n/` | 八种语言的界面文案，键为简体中文原文 |
@@ -80,15 +51,12 @@ iOS 下载通过有限的 `beginBackgroundTask` 延长收尾时间，到期通�
 
 设置与书库都按范围通知，界面只订阅自己用到的部分，不监听整个对象：
 
-- `AppSettings.domain(SettingsDomain.x)` 在该领域（外观、漫画阅读、小说、网络、隐私、书库、订阅、搜索、过滤、维护）任一键变化时通知；`AppSettings.watch(keys)` 用于跨领域的少数键。所有值仍存在同一个 `settings.json` 里，存储格式和备份不变；新增设置键必须归入一个领域（调试模式下会断言）。
 - 内容屏蔽在展示时按当前规则重新匹配，原始缓存保留。`blockedTags` 保存原词，`blockedTagAliases` 按原词保存已确认的普通词别名（含显式空列表，表示不使用内置别名）；预设中相同的分组数据保存在 `blockPresets.<组名>.aliases`。删除原词同时删除其别名。别名沿用原词的 `title:` 或标签命名空间。内置同义词只做确认过的词义关联，不把整个预设分组当作同义词。翻译与已安装词包仅生成候选，用户选择后保存；不依赖界面翻译状态，浏览匹配不联网。已自定义的预设词表不自动覆盖，新增默认词可手动添加或恢复默认。
 - 屏蔽语法：普通词完整匹配标签；`namespace:词` 限定标签分类；`tag:词` 仅匹配任意分类的标签，不参与预设标题匹配；`title:词` 匹配标题；`*` 匹配任意长度，`?` 匹配一个字符（标签完整匹配，标题片段匹配）；`regex:表达式` 使用不区分大小写的正则，可组合为 `female:regex:^step.*mother$` 或 `title:regex:继[母父]`，表达式中的大小写转义保持原样。标题中的纯英文词按整词匹配。预设标题匹配由独立开关控制；无效显式正则不得导致列表无法显示。机器翻译不处理通配符与正则。
 - 默认预设用显式正则合并繁简、英文词形和分隔符变体，英文变体限制词边界。普通规则 `entries` 和扩大范围规则 `strongEntries` 分别保存、编辑；缺省字段使用内置规则，显式空列表保留删除结果。已有自定义普通词表不覆盖；尚未分组的内置宽泛词归入扩大范围，原词及别名保留。`strong` 仅控制扩大范围规则，`title` 独立控制标题匹配；界面勾选、主规则计数和匹配器共用生效集合，别名不重复计数，无额外规则不显示扩大范围开关。恢复默认重置词表及别名，保留各开关。
 - 亲属关系词不足以证明乱伦，统一归入扩大范围；单一性别阵容只作扩大范围线索。BL、腐向、百合、Yuri 的明确标签用于普通规则，标题文字仅用于扩大范围。AI 缩写只用于标签，标题使用明确生成表述。扶她预设不将跨性别相关称谓视为同义词。标签规则与标题规则通过 `tag:`、`title:` 明示，普通词仍可随标题开关匹配标题。
 - 收藏更新默认跳过已确认单篇，图文帖子、直播、短视频和游戏不参与章节更新；同人本、动画、AI 短剧、小说保留首次检查，其他分类仅在已知多章时检查。用户显式关闭“只检查多章节作品”时仍允许重新检查单篇。
-- `Library.instance.work(uid)` 只在这部作品的收藏、历史、进度或章节状态变化时通知；`Library.instance.collection(LibraryCollection.x)` 按收藏、分类、历史、章节分别通知。
 - 书库排队写入按顺序逐项事务提交；失败项及其后的操作保留，后续写入或 `flush()` 重试，未全部落盘不得报告刷新成功。目录同步与读取先排空写入；已读状态按最近一次漫画或视频进度动作合并，不能用逻辑或覆盖较新的未读标记。
-- 大页面按职责拆分：视频页的播放会话在 `VideoSession`，播放区在 `VideoStage`，手势在 `video_page_gestures.dart`；漫画和小说阅读器的翻页、输入、排版与菜单动作分别在各自的 `part` 文件中，共享状态放在抽象基类里。
 
 ## 运行与资源生命周期
 
@@ -97,8 +65,6 @@ iOS 下载通过有限的 `beginBackgroundTask` 延长收尾时间，到期通�
 - 原生媒体的 DNS 地址校验同时接受代理 fake-ip 使用的基准测试地址段 `198.18.0.0/15` 与 `2001:2::/48`，IPv4 映射 IPv6 按其 IPv4 地址检查；其余内网、回环、链路本地及已屏蔽的保留地址仍拒绝。同一 DNS 应答逐条筛选，按原顺序尝试可用记录，全部不可用时拒绝连接。诊断仅记录被滤除的地址类别。连接使用已校验地址，TLS 保留原域名的 SNI 与证书校验。
 - 普通聚合搜索和换源迁移排除资料与独立榜单插件；资料聚合搜索只使用资料插件的普通搜索能力，保留其分页、筛选及进入资料详情的语义。
 
-- Flutter 的 `RouteAware`、实际视口检测、请求取消与代次校验共同约束页面工作；`mounted` 只证明组件仍存在，不能单独授权自动分页、翻译或播放。
-- `VideoSession` 保存恢复信息后释放被完整页面覆盖的播放器、预加载和媒体会话；`PlaybackRelease` 让新播放器等待旧资源关闭。临时弹层和应用后台按各自的状态处理，具体交互见安卓设计准则。
 - 短视频播放池区分当前条目、预加载、最近播放和销毁中资源；未完成关闭的资源仍占额度，当前初始化优先。图片和浏览器资源也按各自所有者与额度管理。
 - 可重试媒体连接失败时，原生传输先重建连接池，再使用既有的有限重试；旧池正常结束进行中的并发请求。直链代理仅对连接异常或超时额外重建一次，不重放取消、证书失败或非瞬时错误。
 - HLS CDN 切换保留清单中的原始分片路由，成功节点仅作为后续优先候选，缓存淘汰后仍可尝试其他备用节点；从已验证播放入口生成的刷新清单 URL 在读取前加入当前媒体会话授权。
@@ -153,30 +119,16 @@ iOS 下载通过有限的 `beginBackgroundTask` 延长收尾时间，到期通�
 
 - 运行日志（设置 → 关于 → 运行日志）按时间从新到旧展示，堆栈跟随事件且保持调用顺序；运行时间线与独立崩溃历史按事件身份去重。报告包含应用版本、是否设置应用代理、涉及的插件版本和安全诊断事件；页面展示最近 2000 条运行事件，导出包含全部保留的运行日志。
 
-- 自动诊断在采集入口按白名单校验，仅保留时间、站点与操作、错误代码、HTTP 状态、网络原因、传输方式、目标主机、异常类型、应用或插件文案键的固定错误模板（不含占位符值），以及 `package:`/`dart:` 代码位置。不采集异常正文、账号、凭据、作品信息、本地路径、签名 URL 或原始原生堆栈。白名单见 `lib/core/diagnostics.dart`。完整模式展示安全诊断信息；脱敏模式额外隐藏目标主机与系统详细版本，模式选择同时作用于页面与导出。普通日志记录生命周期、站点调用结果、重试与故障；debug 额外记录启动步骤、请求编号、方法、耗时、读取字节数、缓存命中与播放状态变化，不记录逐帧播放事件。历史异常按相同事件合并；WebView 控制台输出不记录。
+- 自动诊断在采集入口按白名单校验，仅保留时间、站点与操作、错误代码、HTTP 状态、网络原因、传输方式、目标主机、异常类型、应用或插件文案键的固定错误模板（不含占位符值）。不采集异常正文、账号、凭据、作品信息、本地路径、签名 URL 或原始原生堆栈。完整模式展示安全诊断信息；脱敏模式额外隐藏目标主机与系统详细版本，模式选择同时作用于页面与导出。普通日志记录生命周期、站点调用结果、重试与故障；debug 额外记录启动步骤、请求编号、方法、耗时、读取字节数、缓存命中与播放状态变化，不记录逐帧播放事件。历史异常按相同事件合并；WebView 控制台输出不记录。
 
 - debug 可选择仅本次或仅下次开启；仅下次标志在数据库与插件初始化前消费，启动后提示，退出即关闭。偏好独立保存在 `log_preferences.json`，不混入账号及备份设置。日志存储故障不阻断业务或启动。
 - 运行日志使用白名单净化后的 JSONL，内存最多 2000 条，按 250 ms 或 512 条批量异步落盘。普通模式每次启动覆盖，最多 2 × 1 MiB；长效模式跨启动追加，最多 20 × 5 MiB，达到 100 MiB 后才淘汰最老块。关闭长效模式立即移除历史运行日志，随后覆盖保留本次最近记录。以下崩溃历史独立保留，不受运行日志开关控制。
 
-- Flutter/Dart 未捕获错误在退出前同步写入 `logs/crash.log`（JSON 行，256 KB 轮换）；目录初始化前的异常暂存并在路径可用后补写。启动时将现有日志及轮换文件通过白名单重写，读取时再次校验。Android 在 Application 启动时接入 Java/Kotlin 未捕获异常，保留系统原处理器，仅将结构化事件写入应用私有目录的 `logs/native_crash.log`；Android 11 起收集系统历史退出原因和退出状态，不读取退出描述、ANR 文本或 tombstone。Android 历史日志同样在启动与读取时净化。强杀、断电等退出不能保证产生诊断记录。
+- 历史崩溃记录仍可读取。启动时将现有日志及轮换文件通过白名单重写，读取时再次校验。Android 在 Application 启动时接入 Java/Kotlin 未捕获异常，保留系统原处理器，仅将结构化事件写入应用私有目录的 `logs/native_crash.log`；Android 11 起收集系统历史退出原因和退出状态，不读取退出描述、ANR 文本或 tombstone。Android 历史日志同样在启动与读取时净化。强杀、断电等退出不能保证产生诊断记录。
 
 ## 检查与验证
 
-需要完整检查 Flutter 本体和官方插件时，在仓库根目录运行：
-
-```powershell
-.\tools\check.ps1
-```
-
-Flutter 不在 PATH 上时传入完整路径：`.\tools\check.ps1 -FlutterCommand '<flutter.bat>' -DartCommand '<dart.bat>'`。它依次运行：
-
-1. `tools/check_localizations.mjs`：八种语言的键、占位符和可静态确定的 `tr()` 引用一致。动态文案键仍需人工审查。
-2. `tools/check_styles.mjs`：检查 Flutter 界面是否遵循现有主题与设计令牌，具体用法见安卓设计准则；静态样式检查不等于平台设计验收。
-3. `flutter analyze lib`：静态检查，规则见 `analysis_options.yaml`。
-4. `dart format`：格式检查。手写 JS 使用两空格、多行函数与单引号；生成文件按生成器格式保留。
-5. `tools/publish_sources.mjs`：官方插件离线校验；提供 `videos` 的插件必须声明有效的 `media`，已有媒体与图片声明也会检查传输方式、来源、域名和会话范围，避免发布后才因缺少权限而无法播放。
-
-修改公共契约 `assets/public-contract.json` 后，单独运行 `pnpm --dir clients/web run contract:generate`，同步生成 Dart 和 TypeScript 定义。
+在仓库根目录运行 `.\tools\check.ps1`，检查八语言文案和官方插件清单。各平台编译与实际运行通过自己的入口验收。修改公共契约 `assets/public-contract.json` 后，运行 `pnpm --dir clients/web run contract:generate` 并同步对应平台的生成定义。
 
 - 所有测试、复现脚本、夹具和测试产物统一放在仓库根目录的 `test/`，由 `.gitignore` 排除。
 - 公开内容只使用占位符和演示数据，不提交本机配置、签名私钥、真实账号或会话、用户备份、抓包及原始日志。站点会话提取过程与逆向调试记录不作为公开协议文档。反馈使用应用导出的脱敏报告；Git 忽略规则不能替代提交和发布附件检查。若凭据已公开，先撤销或轮换，再清理文件与历史引用。
@@ -199,7 +151,7 @@ Flutter 不在 PATH 上时传入完整路径：`.\tools\check.ps1 -FlutterComman
 
 ### 发布说明
 
-GitHub Release 正文就是应用内“发现软件新版本”对话框里的更新内容，由 `AppRelease.notesFor`（`lib/engine/app_updater.dart`）解析。格式固定，所有历史版本保持一致：
+GitHub Release 正文就是应用内更新对话框的内容，由各平台更新检查按固定格式读取。格式固定，所有历史版本保持一致：
 
 ```markdown
 ## 中文
@@ -293,43 +245,21 @@ GitHub Release 正文就是应用内“发现软件新版本”对话框里的�
 - 更新记录按 `(created_at DESC, event_key ASC)` 游标分页，不用固定上限截断可访问历史。帖子事件按目标 ID 顺序查找并打开实际帖子，成功取得目标后才标已读；找不到目标、请求失败或离开页面不消耗未读状态。
 - 编辑订阅时，只改备注名称保留检查进度；改目标则保留开关与顺序，为新目标建立基线，旧请求的结果不再写入。重复目标拒绝保存。
 - 自动检查默认每 6 小时，可选关闭或 1/3/6/12/24 小时，也在启动、回到前台和手动时检查。两个站点并发、同一站点串行，五分钟的数据库租约防止同一目标被重复检查；事件按站点、类型和稳定 ID 跨目标去重。首次只建立基线不推送；失败记录安全错误码并指数退避。
-- Android 后台任务由 JobScheduler 启动独立的 Flutter 引擎和原有沙箱，只加载启用订阅关联的站点，不主动刷新全部账号；前台启动时先等后台任务取消并写完。系统可能推迟任务，不保证实时通知。
+- Android 后台任务由 JobScheduler 启动应用后台检查，只加载启用订阅关联的站点，不主动刷新全部账号；前台启动时先等后台任务取消并写完。系统可能推迟任务，不保证实时通知。
 - 应用内记录不依赖通知权限。系统通知需要用户开启并授权，默认不显示标题；成功显示后才标记已投递，被拒或频道关闭时稍后重试，稳定的通知 ID 避免叠加。最多保留最近 500 条。移除目标会停止它的通知，历史事件保留。
 - 订阅附件与图片共用媒体缓存上限，可在“我的 → 存储”中查看和清理；正在使用的附件受保护。缓存只保存可重建的媒体，不替代下载或备份。
 
 ## 跨平台构建与发布
 
+- `release.yml` 在 `codex/release-*` 候选分支推送后构建全平台。可以在默认分支手动选择 `build`。候选运行生成 Android 三个 ABI 的正式签名 APK、Apple IPA 与通用 macOS ZIP、Windows 两种架构的安装程序与便携包，并检查 Web 双架构镜像构建。
+- 将通过验收的同一提交放到默认分支并创建版本标签，再在标签上执行 `publish`。填写构建运行号和三个已验 APK 摘要。流程核对提交、工件、包名、版本码、ABI 和证书，发布 Web 双架构镜像后，把原工件附到同一 GitHub Release。
+- `pubspec.yaml` 保存原生应用版本和构建号，`clients/web/package.json` 保存 Web 版本。联合发布时，两处版本必须与 `vX.Y.Z` 标签一致。发布说明写在 `docs/RELEASE_NOTES.md`。
 
-### Android Compose 正式候选
-
-Android 手机和平板共用 `clients/android`。在 `clients/web` 按 `pnpm-lock.yaml` 安装依赖后，使用 Gradle 9.3.1 执行 `gradle -p clients/android :app:assembleRelease`。Rust 需要三个 Android target 和项目指定的 NDK。源插件、八语言资源和运行时由同一工作树打包。后续 Android 产品修改进入 Compose；历史 Flutter 正式包可通过原版本标签和 Release 获取。
-
-Android 发布工作流提供两个独立操作。从候选提交执行 `build`，保留运行号、三个 ABI 的 APK 和 SHA-256。对这些文件完成签名、覆盖安装和首装验收后，在指向同一提交的版本标签上执行 `publish`，填写原运行号及三个已验摘要。工作流核对源码、包名、版本码、ABI 和正式证书后将原文件附到 Release。缺少签名配置时正式构建报错；本地仍可构建无签名包进行静态核查。Windows 候选构建和 Web 镜像分发使用各自工作流。
-
-### GitHub Actions
-
-
-- check.yml：由原生 release.yml 调用，执行生产文案、样式、分析、格式与官方插件离线校验。
-- release.yml：推送与 pubspec.yaml 对应的 vX.Y.Z 标签后，自动构建 Android、iOS 和 Windows，全部成功后统一发布附件。发布前更新 docs/RELEASE_NOTES.md。
-- ios.yml：相关 PR 自动编译 iOS 真机 Release 并打包未签名 IPA。标签发布使用 release 环境，有完整签名配置时导出已签名 IPA，无配置时提供标注 unsigned 的 IPA，部分配置缺失时失败。
-- web-release.yml：独立 Web Docker 发布入口，仅允许在默认分支手动触发；版本来自 clients/web/package.json，不依赖 Android pubspec.yaml 版本。启用 publish 后推送 Web 镜像版本标签和 latest 标签。
-- windows-ci.yml / windows-release.yml：由主发布流程调用，检查 WinUI 3 项目并打包 x64 与 ARM64 安装程序、便携包及 SHA-256 校验文件。
-
-Android 与 iOS 的版本标签必须与 pubspec.yaml 一致；Web 版本由 clients/web/package.json 管理。没有更新对应平台版本时不要重用已有发布标签。原生 Release 正文只含中文和 English 两节，遵守 DEVELOPMENT.md 既有格式。
-
-### Secrets 与外部设置
-
-为 release 环境配置保护规则、允许的发布分支/标签和必要审批；普通 PR 检查不传递发布 Secrets。构建 job 只有 contents:read，只有最终发布 job 有 contents:write；不可信 PR 不得配置为可进入 release 环境。
-
-| Secrets | 用途 | 缺失时 |
-| --- | --- | --- |
-| ANDROID_KEYSTORE_BASE64、ANDROID_KEYSTORE_PASSWORD、ANDROID_KEY_ALIAS、ANDROID_KEY_PASSWORD | Android 正式签名 | 仅编译，不上传 APK |
-| IOS_CERTIFICATE_BASE64、IOS_CERTIFICATE_PASSWORD、IOS_PROVISIONING_PROFILE_BASE64 | iOS PKCS#12 证书、密码与描述文件 | 全部缺失时生成 unsigned IPA；部分缺失时失败 |
-| WINDOWS_PFX_BASE64、WINDOWS_PFX_PASSWORD | Windows Authenticode PKCS#12 代码签名证书与密码（可选 `vars.WINDOWS_TIMESTAMP_URL`） | 全部缺失时生成明确标注 `unsigned` 的安装包与便携包；部分缺失时失败 |
-
-iOS 签名由 `tools/ios_signing.py` 在临时钥匙串中完成，团队、Bundle ID 与导出方式从未过期且不含通配符的描述文件读取；证书必须与描述文件匹配。支持开发、已登记设备分发、企业或 App Store Connect 导出，不自动上传 Apple 服务。签名配置与材料仅写到被忽略的位置，结束时恢复钥匙串搜索列表并删除临时钥匙串、描述文件和配置。不要把这些材料或真实账号信息加入仓库。
-
-
+| 设置 | 用途 |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` | 正式 Android APK 必须使用的发布密钥 |
+| `WINDOWS_PFX_BASE64`、`WINDOWS_PFX_PASSWORD`、可选 `WINDOWS_TIMESTAMP_URL` | Windows Authenticode 签名。未配置证书时生成标有 unsigned 的文件 |
+| `DOCKERHUB_IMAGE`、`DOCKERHUB_USERNAME`、`DOCKERHUB_TOKEN` | Web 双架构镜像发布 |
 
 ## 播放缓存与反搜历史
 
@@ -354,7 +284,7 @@ iOS 签名由 `tools/ios_signing.py` 在临时钥匙串中完成，团队、Bund
 - 官方世界书术语包目前覆盖 `zh-Hans`、`zh-Hant`、`ja`、`ko`、`en`、`es`、`ru`、`ar`，通用术语来自 EhTagTranslation 的已审校标签，并补充公开英文世界书 Eldoria 的专有名词和常用词；生成脚本为 `tools/build_worldbook_terms.mjs`，仅纳入通用标签命名空间，排除作者、角色和社团名以避免误匹配。
 - 资源导入上限 12 MiB；会话文件上限 32 MiB，采用备份的资源与会话结构，导入先校验、再事务合并并重映射冲突。导出包含引用的角色资源、世界书及会话快照，密钥和服务配置不在文件中。Markdown 不执行 HTML／脚本，也不自动请求外部图片。
 - 酒馆编辑器以深拷贝保留资源 JSON，保存时只改写标准角色卡字段、开场白、内嵌世界书及世界书条目与触发规则，未识别字段继续写回原资源。Web 端编辑使用资源版本号执行乐观并发校验，冲突时保留当前内容并要求重新读取。
-- 资源编辑草稿保存在 Flutter 本机数据库或 Web 浏览器的 IndexedDB 中，随同一资源版本重新打开；无痕编辑不自动落盘。草稿独立于正式资源与备份，保存完成后清除对应草稿。
+- 资源编辑草稿保存在客户端的本机存储中，随同一资源版本重新打开；无痕编辑不自动落盘。草稿独立于正式资源与备份，保存完成后清除对应草稿。
 - 酒馆资源文本每次变更时在同一数据库操作中记录旧内容，按资源保留最近八份。文本历史随数据库备份恢复，回看后仍需在编辑器保存。单独导出的角色卡、世界书与会话不带文本版本历史。
 - AI 创作先以结构化指令生成角色卡或世界书 JSON，再通过 `TavernResource.parse` 校验名称、正文和条目结构；校验通过前不写入资源库。生成过程复用独立酒馆模型连接，取消会中止请求，模型原文只显示在当前草稿页。
 

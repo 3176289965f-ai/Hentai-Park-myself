@@ -1,5 +1,8 @@
+using Park.Native.Bindings;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
+using Park.Core;
 using Park.Core.Configuration;
 using Park.Core.Models;
 
@@ -15,10 +18,13 @@ public enum LibraryCollection
 
 public sealed record CategoryEntry(long Id, string Name, int Sort);
 
+public sealed record HistoryDomainScope(IReadOnlyList<string> Categories, IReadOnlyDictionary<string, string> SourceCategories);
+
 public sealed record FavoriteWorkEntry(
     WorkItem Item,
     long? FavoritedAt,
-    IReadOnlyList<string> Categories);
+    IReadOnlyList<string> Categories,
+    long LastRead = 0);
 
 public sealed record MigrationResult(bool Completed, bool KeptOriginalFavorite, int MatchedChapters, int UnmatchedWithProgress);
 
@@ -114,6 +120,48 @@ public sealed class LibraryStore
         CollectionChanged?.Invoke(LibraryCollection.Favorites);
     }
 
+    public event Action<string>? ReaderModeChanged;
+
+    public Task<ReaderPageMode?> ReadWorkReaderModeAsync(WorkItem item, CancellationToken ct = default)
+    {
+        return _db.ReadAsync<ReaderPageMode?>(async conn =>
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT reader_mode FROM works WHERE source=$source AND id=$id";
+            cmd.Parameters.AddWithValue("$source", item.Source);
+            cmd.Parameters.AddWithValue("$id", item.Id);
+            var value = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            return value is long mode and >= 0 and <= 2 ? (ReaderPageMode)mode : null;
+        }, ct);
+    }
+
+    public async Task SetWorkReaderModeAsync(WorkItem item, ReaderPageMode? mode, CancellationToken ct = default)
+    {
+        if (mode.HasValue && !Enum.IsDefined(mode.Value)) throw new ArgumentOutOfRangeException(nameof(mode));
+        await _db.WriteTransactionAsync(async (conn, tx) =>
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = mode.HasValue
+                ? """
+                  INSERT INTO works(source,id,title,cover,json,reader_mode) VALUES($source,$id,$title,$cover,$json,$mode)
+                  ON CONFLICT(source,id) DO UPDATE SET reader_mode=excluded.reader_mode
+                  """
+                : "UPDATE works SET reader_mode=NULL WHERE source=$source AND id=$id";
+            cmd.Parameters.AddWithValue("$source", item.Source);
+            cmd.Parameters.AddWithValue("$id", item.Id);
+            if (mode.HasValue)
+            {
+                cmd.Parameters.AddWithValue("$title", item.Title);
+                cmd.Parameters.AddWithValue("$cover", item.Cover);
+                cmd.Parameters.AddWithValue("$json", item.RawJson.ToJsonString());
+                cmd.Parameters.AddWithValue("$mode", (int)mode.Value);
+            }
+            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }, ct).ConfigureAwait(false);
+        ReaderModeChanged?.Invoke(item.Uid);
+    }
+
     public async Task<bool> IsFavoriteAsync(string source, string workId, CancellationToken ct = default)
     {
         await FlushAsync(ct).ConfigureAwait(false);
@@ -126,6 +174,61 @@ public sealed class LibraryStore
             var val = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
             return val is not null && Convert.ToInt32(val) == 1;
         }, ct).ConfigureAwait(false);
+    }
+
+    public async Task<JsonObject> FavoriteCardStatsAsync(CancellationToken ct = default)
+    {
+        await FlushAsync(ct).ConfigureAwait(false);
+        return JsonNode.Parse(await _db.Progress.FavoriteCardStatsAsync(ct).ConfigureAwait(false))!.AsObject();
+    }
+
+    public async Task<HostFavoriteCheck?> BeginFavoriteCheckAsync(long? category, string manifests, CancellationToken ct)
+    {
+        await FlushAsync(ct).ConfigureAwait(false);
+        await AppSettings.Instance.FlushAsync(ct).ConfigureAwait(false);
+        return await _db.Progress.BeginFavoriteCheckAsync(category, manifests, AppSettings.Instance.DownloadDirectory, ct).ConfigureAwait(false);
+    }
+
+    public async Task<JsonObject> ApplyFavoriteDetailAsync(HostFavoriteCheck batch, int index, WorkDetail detail, CancellationToken ct)
+    {
+        var result = await _db.Progress.ApplyFavoriteDetailAsync(batch, index, detail.Item.RawJson.ToJsonString(), ct).ConfigureAwait(false);
+        WorkChanged?.Invoke(detail.Item.Uid);
+        return JsonNode.Parse(result)!.AsObject();
+    }
+
+    public async Task<SimilarFavorite?> SimilarFavoriteAsync(WorkItem item, CancellationToken ct = default)
+    {
+        await FlushAsync(ct).ConfigureAwait(false);
+        return await _db.Progress.SimilarFavoriteAsync(item.Source, item.Id, item.Title, ct).ConfigureAwait(false);
+    }
+
+    public async Task EditFavoritesAsync(IReadOnlyList<WorkItem> works, FavoriteEdit action, CancellationToken ct = default)
+    {
+        await FlushAsync(ct).ConfigureAwait(false);
+        var targets = works.Select(work => new FavoriteIdentity(work.Source, work.Id)).ToArray();
+        await _db.Progress.EditFavoritesAsync(targets, action, ct).ConfigureAwait(false);
+        foreach (var work in works) WorkChanged?.Invoke(work.Uid);
+        CollectionChanged?.Invoke(LibraryCollection.Favorites);
+    }
+
+    public async Task<bool> MigrateFavoriteAsync(WorkItem from, WorkDetail target, string domain, bool categories,
+        bool progress, bool remove, CancellationToken ct = default)
+    {
+        var item = target.Item;
+        if (item.Source == from.Source || item.MediaKind != from.MediaKind || string.IsNullOrWhiteSpace(item.Title))
+            throw new ArgumentException(nameof(target));
+        var summary = new JsonObject { ["id"] = item.Id, ["title"] = item.Title, ["mediaKind"] = item.MediaKind, ["contentDomain"] = domain };
+        foreach (var key in new[] { "cover", "subtitle", "authors", "singleChapterId", "chaptersComplete" })
+            if (item.RawJson[key] is { } value) summary[key] = value.DeepClone();
+        if (target.Chapters is { } chapters)
+            summary["chapters"] = new JsonArray(chapters.Select(ch => new JsonObject { ["id"] = ch.Id, ["title"] = ch.Title }).ToArray());
+        await FlushAsync(ct).ConfigureAwait(false);
+        var removed = await _db.Progress.MigrateFavoriteAsync(from.Source, from.Id, item.Source, summary.ToJsonString(),
+            categories, progress, remove, ct).ConfigureAwait(false);
+        WorkChanged?.Invoke(from.Uid);
+        WorkChanged?.Invoke(item.Uid);
+        CollectionChanged?.Invoke(LibraryCollection.Favorites);
+        return removed;
     }
 
     public async Task<IReadOnlyList<FavoriteWorkEntry>> GetFavoritesAsync(
@@ -142,8 +245,10 @@ public sealed class LibraryStore
                 SELECT w.source, w.id, w.json, w.favorited_at,
                        (SELECT json_group_array(c.name)
                         FROM work_categories m JOIN categories c ON c.id = m.category_id
-                        WHERE m.source = w.source AND m.work_id = w.id) AS cats
+                        WHERE m.source = w.source AND m.work_id = w.id) AS cats,
+                       COALESCE(h.time, 0)
                 FROM works w
+                LEFT JOIN history h ON h.source = w.source AND h.work_id = w.id
                 WHERE w.favorite = 1
                 ORDER BY COALESCE(w.favorited_at, 0) DESC;
                 """;
@@ -178,7 +283,7 @@ public sealed class LibraryStore
                     continue;
                 }
 
-                results.Add(new FavoriteWorkEntry(work, favAt, cats));
+                results.Add(new FavoriteWorkEntry(work, favAt, cats, reader.GetInt64(5)));
             }
             return (IReadOnlyList<FavoriteWorkEntry>)results;
         }, ct).ConfigureAwait(false);
@@ -220,6 +325,44 @@ public sealed class LibraryStore
         CollectionChanged?.Invoke(LibraryCollection.Categories);
     }
 
+    public Task NameCategoryAsync(long? id, string name, CancellationToken ct = default) =>
+        ChangeCategoriesAsync(() => _db.Progress.NameCategoryAsync(id, name.Trim(), ct), ct);
+
+    public Task RemoveCategoryAsync(long id, CancellationToken ct = default) =>
+        ChangeCategoriesAsync(() => _db.Progress.RemoveCategoryAsync(id, ct), ct);
+
+    public Task ReorderCategoriesAsync(long[] ids, CancellationToken ct = default) =>
+        ChangeCategoriesAsync(() => _db.Progress.ReorderCategoriesAsync(ids, ct), ct);
+
+    public async Task<LibraryCategory[]> WorkCategoriesAsync(WorkItem work, CancellationToken ct = default)
+    {
+        await FlushAsync(ct).ConfigureAwait(false);
+        return await _db.Progress.WorkCategoriesAsync(work.Source, work.Id, ct).ConfigureAwait(false);
+    }
+
+    public async Task EditDownloadCategoriesAsync(DownloadTaskItem task, long[] added, long[] removed)
+    {
+        await ChangeCategoriesAsync(() => _db.Progress.EditDownloadCategoriesAsync(task.Work.Source, task.Work.Id,
+            task.ChapterId, added, removed), CancellationToken.None).ConfigureAwait(false);
+        WorkChanged?.Invoke(task.Work.Uid);
+        CollectionChanged?.Invoke(LibraryCollection.Favorites);
+    }
+
+    public async Task EditFavoriteCategoriesAsync(WorkItem work, long[] added, long[] removed)
+    {
+        await ChangeCategoriesAsync(() => _db.Progress.EditFavoriteCategoriesAsync(work.Source, work.Id, added, removed),
+            CancellationToken.None).ConfigureAwait(false);
+        WorkChanged?.Invoke(work.Uid);
+        CollectionChanged?.Invoke(LibraryCollection.Favorites);
+    }
+
+    private async Task ChangeCategoriesAsync(Func<Task> change, CancellationToken ct)
+    {
+        await FlushAsync(ct).ConfigureAwait(false);
+        await change().ConfigureAwait(false);
+        CollectionChanged?.Invoke(LibraryCollection.Categories);
+    }
+
     public async Task RecordReadingProgressAsync(
         WorkItem item,
         string chapterId,
@@ -234,35 +377,8 @@ public sealed class LibraryStore
 
         await EnqueueWriteAsync(async token =>
         {
-            await _db.WriteTransactionAsync(async (conn, tx) =>
-            {
-                await UpsertWorkSnapshotAsync(conn, tx, item, token).ConfigureAwait(false);
-                await using var chCmd = conn.CreateCommand();
-                chCmd.Transaction = tx;
-                chCmd.CommandText = """
-                    INSERT INTO chapters (source, work_id, chapter_id, title, "read", last_page, page_count, date_read, progress_updated_at)
-                    VALUES ($src, $wid, $cid, $title, $read, $page, $count, $dread, $now)
-                    ON CONFLICT(source, work_id, chapter_id) DO UPDATE SET
-                        title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE chapters.title END,
-                        "read" = excluded."read",
-                        last_page = excluded.last_page,
-                        page_count = excluded.page_count,
-                        date_read = excluded.date_read,
-                        progress_updated_at = excluded.progress_updated_at;
-                    """;
-                chCmd.Parameters.AddWithValue("$src", item.Source);
-                chCmd.Parameters.AddWithValue("$wid", item.Id);
-                chCmd.Parameters.AddWithValue("$cid", chapterId);
-                chCmd.Parameters.AddWithValue("$title", chapterTitle);
-                chCmd.Parameters.AddWithValue("$read", completed ? 1 : 0);
-                chCmd.Parameters.AddWithValue("$page", Math.Max(0, lastPage));
-                chCmd.Parameters.AddWithValue("$count", Math.Max(0, pageCount));
-                chCmd.Parameters.AddWithValue("$dread", completed ? (object)now : DBNull.Value);
-                chCmd.Parameters.AddWithValue("$now", now);
-                await chCmd.ExecuteNonQueryAsync(token).ConfigureAwait(false);
-
-                await UpsertHistoryInternalAsync(conn, tx, item.Source, item.Id, now, chapterId, chapterTitle, lastPage, pageCount, null, token).ConfigureAwait(false);
-            }, token).ConfigureAwait(false);
+            await _db.WriteTransactionAsync((conn, tx) => UpsertWorkSnapshotAsync(conn,tx,item,token),token).ConfigureAwait(false);
+            await _db.Progress.TurnPageAsync(new PageTurn(new ChapterKey(item.Source,item.Id,chapterId),chapterId,chapterTitle,lastPage,pageCount,now),token).ConfigureAwait(false);
         }, ct).ConfigureAwait(false);
 
         WorkChanged?.Invoke(item.Uid);
@@ -284,35 +400,8 @@ public sealed class LibraryStore
 
         await EnqueueWriteAsync(async token =>
         {
-            await _db.WriteTransactionAsync(async (conn, tx) =>
-            {
-                await UpsertWorkSnapshotAsync(conn, tx, item, token).ConfigureAwait(false);
-                await using var chCmd = conn.CreateCommand();
-                chCmd.Transaction = tx;
-                chCmd.CommandText = """
-                    INSERT INTO chapters (source, work_id, chapter_id, title, "read", position, duration, date_read, position_updated_at)
-                    VALUES ($src, $wid, $cid, $title, $read, $pos, $dur, $dread, $now)
-                    ON CONFLICT(source, work_id, chapter_id) DO UPDATE SET
-                        title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE chapters.title END,
-                        "read" = excluded."read",
-                        position = excluded.position,
-                        duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE chapters.duration END,
-                        date_read = excluded.date_read,
-                        position_updated_at = excluded.position_updated_at;
-                    """;
-                chCmd.Parameters.AddWithValue("$src", item.Source);
-                chCmd.Parameters.AddWithValue("$wid", item.Id);
-                chCmd.Parameters.AddWithValue("$cid", chapterId);
-                chCmd.Parameters.AddWithValue("$title", chapterTitle);
-                chCmd.Parameters.AddWithValue("$read", completed ? 1 : 0);
-                chCmd.Parameters.AddWithValue("$pos", Math.Max(0, positionSeconds));
-                chCmd.Parameters.AddWithValue("$dur", Math.Max(0, durationSeconds));
-                chCmd.Parameters.AddWithValue("$dread", completed ? (object)now : DBNull.Value);
-                chCmd.Parameters.AddWithValue("$now", now);
-                await chCmd.ExecuteNonQueryAsync(token).ConfigureAwait(false);
-
-                await UpsertHistoryInternalAsync(conn, tx, item.Source, item.Id, now, chapterId, chapterTitle, 0, 0, Math.Max(0, positionSeconds), token).ConfigureAwait(false);
-            }, token).ConfigureAwait(false);
+            await _db.WriteTransactionAsync((conn, tx) => UpsertWorkSnapshotAsync(conn,tx,item,token),token).ConfigureAwait(false);
+            await _db.Progress.SavePositionAsync(new MediaPosition(new ChapterKey(item.Source,item.Id,chapterId),chapterTitle,Math.Max(0,positionSeconds),durationSeconds>0 ? durationSeconds : null,now),token).ConfigureAwait(false);
         }, ct).ConfigureAwait(false);
 
         WorkChanged?.Invoke(item.Uid);
@@ -356,33 +445,113 @@ public sealed class LibraryStore
         }, ct).ConfigureAwait(false);
     }
 
-    public async Task<IReadOnlyList<HistoryEntry>> GetHistoryAsync(int limit = 200, CancellationToken ct = default, string? source = null, string? workId = null)
+    public Task<IReadOnlyList<HistoryEntry>> GetHistoryAsync(int limit = 200, CancellationToken ct = default, HistoryEntry? before = null, string? source = null, string keyword = "", HistoryDomainScope? scope = null) =>
+        ReadHistoryAsync(limit, source, null, before, ct, keyword, scope);
+
+    public Task RemoveHistoryAsync(IReadOnlyCollection<HistoryEntry> entries, CancellationToken ct = default)
+    {
+        var positions = entries.Select(entry => new HistoryPosition(entry.Item.Source, entry.Item.Id,
+            entry.ChapterTitle, entry.PageCount, entry.Position, entry.Time)).ToArray();
+        return RemoveHistoryAsync(positions, ct);
+    }
+
+    public async Task RemoveHistoryAsync(HistoryPosition[] positions, CancellationToken ct = default)
+    {
+        await FlushAsync(ct).ConfigureAwait(false);
+        await _db.Progress.RemoveHistoryAsync(positions, ct).ConfigureAwait(false);
+        CollectionChanged?.Invoke(LibraryCollection.History);
+    }
+
+    private const string HistoryDomainPredicate = """
+        ($domains IS NULL OR COALESCE(
+            (SELECT value FROM json_each($sourceDomains) WHERE key=h.source),
+            (SELECT value FROM json_each($knownDomains) WHERE value=json_extract(w.json,'$.contentDomain')),
+            'other'
+        ) IN (SELECT value FROM json_each($domains)))
+        """;
+
+    private static void BindHistoryScope(SqliteCommand cmd, HistoryDomainScope? scope)
+    {
+        cmd.Parameters.AddWithValue("$domains", scope is null ? DBNull.Value : JsonSerializer.Serialize(scope.Categories));
+        cmd.Parameters.AddWithValue("$sourceDomains", scope is null ? DBNull.Value : JsonSerializer.Serialize(scope.SourceCategories));
+        cmd.Parameters.AddWithValue("$knownDomains", scope is null ? DBNull.Value : JsonSerializer.Serialize(PublicContract.Categories));
+    }
+
+    public async Task<HistoryPosition[]> GetHistoryScopePositionsAsync(string? source, HistoryDomainScope? scope, CancellationToken ct = default)
     {
         await FlushAsync(ct).ConfigureAwait(false);
         return await _db.ReadAsync(async conn =>
         {
             await using var cmd = conn.CreateCommand();
-            var filter = source == null ? "" : "WHERE h.source = $source AND h.work_id = $work";
+            cmd.CommandText = $"""
+                SELECT h.source, h.work_id, h.chapter_title, h.page_count, h.position, h.time
+                FROM history h JOIN works w ON w.source=h.source AND w.id=h.work_id
+                WHERE ($source IS NULL OR h.source=$source) AND {HistoryDomainPredicate}
+                """;
+            BindHistoryScope(cmd, scope);
+            cmd.Parameters.AddWithValue("$source", (object?)source ?? DBNull.Value);
+            var positions = new List<HistoryPosition>();
+            await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                positions.Add(new HistoryPosition(reader.GetString(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2),
+                    reader.GetInt64(3), reader.IsDBNull(4) ? null : reader.GetInt64(4), reader.GetInt64(5)));
+            return positions.ToArray();
+        }, ct).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<string>> GetHistorySourcesAsync(CancellationToken ct = default, HistoryDomainScope? scope = null)
+    {
+        await FlushAsync(ct).ConfigureAwait(false);
+        return await _db.ReadAsync(async conn =>
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"SELECT DISTINCT h.source FROM history h JOIN works w ON w.source=h.source AND w.id=h.work_id WHERE {HistoryDomainPredicate} ORDER BY h.source";
+            BindHistoryScope(cmd, scope);
+            var sources = new List<string>();
+            await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false)) sources.Add(reader.GetString(0));
+            return (IReadOnlyList<string>)sources;
+        }, ct).ConfigureAwait(false);
+    }
+
+    public async Task<HistoryEntry?> GetWorkHistoryAsync(WorkItem work, CancellationToken ct = default) =>
+        (await ReadHistoryAsync(1, work.Source, work.Id, null, ct).ConfigureAwait(false)).FirstOrDefault();
+
+    private async Task<IReadOnlyList<HistoryEntry>> ReadHistoryAsync(int limit, string? source, string? work, HistoryEntry? before, CancellationToken ct, string keyword = "", HistoryDomainScope? scope = null)
+    {
+        await FlushAsync(ct).ConfigureAwait(false);
+        return await _db.ReadAsync(async conn =>
+        {
+            await using var cmd = conn.CreateCommand();
             cmd.CommandText = $"""
                 SELECT h.source, h.work_id, h.time, h.chapter_id, h.chapter_title, h.page, h.page_count, h.position, w.json
                 FROM history h
                 JOIN works w ON w.source = h.source AND w.id = h.work_id
-                {filter}
-                ORDER BY h.time DESC
+                WHERE ($source IS NULL OR h.source = $source)
+                  AND {HistoryDomainPredicate}
+                  AND ($work IS NULL OR h.work_id = $work)
+                  AND ($keyword = '' OR instr(lower(w.title), lower($keyword)) > 0
+                       OR instr(lower(h.work_id), lower($keyword)) > 0)
+                  AND ($time IS NULL OR h.time < $time
+                    OR (h.time = $time AND (h.source, h.work_id) > ($lastSource, $lastWork)))
+                ORDER BY h.time DESC, h.source, h.work_id
                 LIMIT $lim;
                 """;
-            if (source != null)
-            {
-                cmd.Parameters.AddWithValue("$source", source);
-                cmd.Parameters.AddWithValue("$work", workId ?? "");
-            }
+            BindHistoryScope(cmd, scope);
             cmd.Parameters.AddWithValue("$lim", limit);
+            cmd.Parameters.AddWithValue("$source", (object?)source ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$work", (object?)work ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$keyword", keyword);
+            cmd.Parameters.AddWithValue("$time", (object?)before?.Time ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$lastSource", (object?)before?.Item.Source ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$lastWork", (object?)before?.Item.Id ?? DBNull.Value);
             var list = new List<HistoryEntry>();
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await r.ReadAsync(ct).ConfigureAwait(false))
             {
                 var src = r.GetString(0);
                 var obj = JsonNode.Parse(r.GetString(8)) as JsonObject ?? [];
+                obj["id"] = r.GetString(1);
                 list.Add(new HistoryEntry(
                     WorkItem.FromJson(src, obj),
                     r.GetInt64(2),

@@ -17,7 +17,6 @@ COPY clients/web/apps ./apps
 COPY clients/web/scripts ./scripts
 COPY assets /app/assets
 COPY pubspec.yaml /app/pubspec.yaml
-COPY LICENSE /app/LICENSE
 RUN pnpm install --frozen-lockfile
 RUN node scripts/build.mjs --external-daemon
 RUN CI=true pnpm install --prod --frozen-lockfile --offline

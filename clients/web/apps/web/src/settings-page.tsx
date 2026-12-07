@@ -61,6 +61,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
     'tavernAssets',
     'tavernEdits',
     'tavernConversations',
+    'tavernConnections',
     'worldbookTerms',
     'subscriptionEventTargets',
     'settings',
@@ -137,11 +138,11 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
   };
 
   const confirmSensitiveExport = async () => {
-    const hasSensitive = include.some((k) => ['accounts', 'cookies'].includes(k));
+    const hasSensitive = include.some((k) => ['accounts', 'cookies', 'tavernConnectionSecrets'].includes(k));
     if (!hasSensitive) return true;
     return confirmAction({
-      title: t('导出备份'),
-      description: t('已选择导出站点凭据。备份未加密，确认继续？'),
+      title: t('备份包含未加密的账号或密钥'),
+      description: t('你勾选了站点账号、Cookie 或模型 API 密钥。导出的备份文件以明文或压缩格式存储这些凭据，请勿公开分享。确认继续导出？'),
       confirmLabel: t('确认导出'),
       danger: true,
     });
@@ -154,7 +155,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
       link.href = api.backupExportParkbakUrl(include);
       link.download = `hentai-park-${new Date().toISOString().slice(0, 10)}.parkbak`;
       link.click();
-      setBackupMessage(t('已开始下载 .parkbak 备份'));
+      setBackupMessage(t('已触发 .parkbak 备份下载（兼容 Android 客户端）'));
       return;
     }
     setBusy(true);
@@ -215,13 +216,12 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
         ? await api.backupImportParkbak(pendingParkbakFile)
         : await api.backupImport(pendingBackup!);
       if (value.imported !== true) throw new Error(t('服务端未确认导入完成'));
-      const skipped = Array.isArray(value.skipped) ? value.skipped : [];
-      setBackupMessage(skipped.length ? t('未恢复的项目') + ' · ' + skipped.join(', ') : t('备份已合并，请加载最新设置和相关页面。'));
+      setBackupMessage(t('备份已合并，请加载最新设置和相关页面。'));
       setPendingBackup(undefined);
       setPendingParkbakFile(undefined);
       setPreview(undefined);
       setExternal(true);
-      if (!skipped.length) showToast(t('备份导入成功'), 'success');
+      showToast(t('备份导入成功'), 'success');
     } catch (error) {
       setBackupMessage(errorMessage(error));
     } finally {
@@ -267,7 +267,9 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
     ['tavernEdits', t('文本版本历史')],
     ['tavernAssets', t('酒馆资源')],
     ['tavernConversations', t('酒馆会话')],
+    ['tavernConnections', t('模型连接设置')],
     ['worldbookTerms', t('世界书术语词包')],
+    ['tavernConnectionSecrets', t('模型API密钥（敏感）')],
     ['subscriptionEventTargets', t('更新关联目标')],
     ['accounts', t('站点账号（敏感）')],
     ['cookies', t('站点Cookie（敏感）')],
@@ -278,8 +280,8 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
     { title: '作品', keys: ['works', 'chapters', 'history', 'library', 'categories', 'novelNotes', 'downloads'] },
     { title: '订阅', keys: ['subscriptions', 'subscriptionSeen', 'subscriptionEvents', 'eventReadStates', 'subscriptionEventTargets'] },
     { title: '站点设置', keys: ['settings', 'sourceRegistry', 'sourceSettings'] },
-    { title: '酒馆', keys: ['tavernAssets','tavernEdits', 'tavernConversations', 'worldbookTerms'] },
-    { title: '隐私与安全', keys: ['accounts', 'cookies'] },
+    { title: '酒馆', keys: ['tavernAssets','tavernEdits', 'tavernConversations', 'tavernConnections', 'worldbookTerms'] },
+    { title: '隐私与安全', keys: ['tavernConnectionSecrets', 'accounts', 'cookies'] },
   ];
   const sections = [
     'appearance',
@@ -787,7 +789,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
     case 'backup':
       content = (
         <section className="settings-panel" id="backup" tabIndex={-1}>
-          <MaintenanceStatus manageBackups />
+          <MaintenanceStatus />
           <PreferenceFields
             keys={['autoBackupHours', 'autoBackupKeep']}
             settings={settings}
@@ -825,7 +827,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
             ))}
           </div>
           <p className="muted">
-            {t('Web JSON 用于 Web 恢复。与 Android 交换时请选择 .parkbak，平台专用数据只能在原客户端恢复。')}
+            {t('支持与 Android 客户端互通的 .parkbak 压缩备份及 Web JSON 备份。导出敏感分区前会确认明文凭据风险。')}
           </p>
           <div className="action-row">
             <button className="primary-link" disabled={busy} onClick={() => void exportBackup('parkbak')}>
@@ -850,7 +852,6 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
               <h3>{t('合并预览')}</h3>
               <p>{t('确认时按服务端当时状态重新检查并合并；冲突保留较新记录，恢复的站点保持禁用。')}</p>
               <div className="table-scroll" tabIndex={0} role="region" aria-label={t('备份合并预览')}>
-                {!!preview.skipped?.length && <p>{t('未恢复的项目')} · {preview.skipped.join(', ')}</p>}
                 <table className="backup-preview-table">
                   <thead>
                     <tr>

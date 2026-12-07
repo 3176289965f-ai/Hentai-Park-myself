@@ -2145,5 +2145,7 @@
   "已找到 {count} 条视频": "Found {count} videos",
   "播放全部": "Play all",
   "更新列表": "Update playlist",
-  "保存失败": "Could not save"
+  "保存失败": "Could not save",
+  "内容分类": "Content classification",
+  "已读章节": "Read chapters"
 }

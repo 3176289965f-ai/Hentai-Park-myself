@@ -3,7 +3,6 @@ import { api } from '../api.js';
 import { navigateClick, searchSelectionQuery } from '../app/app-context.js';
 import { NavigationIcon } from '../browse-ui.js';
 import { t } from '../i18n.js';
-import { errorMessage } from '../page-ui.js';
 import { useSharedState } from '../native.js';
 import { usePreferences } from '../preferences.js';
 import { SearchTools } from '../search-tools.js';
@@ -42,33 +41,23 @@ export function SearchBox({
   const [value, setValue] = useState(initial);
   const [composing, setComposing] = useState(false);
   const [focused, setFocused] = useState(false);
-  const [suggestions, setSuggestions] = useState<Array<{ keyword: string; label: string; subtitle?: string; appendable?: boolean }>>([]);
+  const [suggestions, setSuggestions] = useState<Array<{ keyword: string; label: string; subtitle?: string }>>([]);
   const [resolved, setResolved] = useState<Array<{ source: string; type: string; workId?: string; href?: string; url?: string }>>([]);
-  const inputRef = useRef<HTMLInputElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setValue(initial);
   }, [initial, scope, source, view]);
 
-  const [feedback, setFeedback] = useState('');
-  const category = new URLSearchParams(window.location.search).get('category');
-  const historyScope = source ? ['source', source] : category ? ['domain', category] : ['all'];
-  const bucket = JSON.stringify(historyScope);
-  const buckets = prefs.settings.searchHistories as Record<string, unknown> | undefined;
-  const current = buckets?.[bucket];
-  const legacy = historyScope[0] === 'all' ? prefs.settings.searchHistory : [];
-  const historyItems = [...new Set([...(Array.isArray(current) ? current : []), ...(Array.isArray(legacy) ? legacy : [])]
-    .filter((word): word is string => typeof word === 'string').map(word => word.trim()).filter(Boolean))].slice(0, 30);
-  const editHistory = (operation: 'remember' | 'remove' | 'clear', term?: string) => {
-    setFeedback('');
-    void api.editSearchHistory(historyScope, operation, term).catch(reason => setFeedback(errorMessage(reason)));
-  };
+  const historyItems = Array.isArray(prefs.settings.searchHistory)
+    ? (prefs.settings.searchHistory as unknown[]).filter((x): x is string => typeof x === 'string' && Boolean(x.trim()))
+    : [];
 
   const recordHistory = (term: string) => {
     const clean = term.trim();
     if (!clean || shared.incognito) return;
-    editHistory('remember', clean);
+    const next = [clean, ...historyItems.filter((item) => item !== clean)].slice(0, 20);
+    void prefs.save({ searchHistory: next });
     try {
       sessionStorage.setItem('hp-last-search', JSON.stringify({ q: clean, scope, source, view, filters }));
     } catch {
@@ -104,7 +93,7 @@ export function SearchBox({
   useEffect(() => {
     if (composing || !focused) return;
     const trimmed = value.trim();
-    if (!trimmed || /\s$/.test(value)) {
+    if (!trimmed) {
       setSuggestions([]);
       setResolved([]);
       return;
@@ -160,13 +149,11 @@ export function SearchBox({
       >
         <NavigationIcon name="/search" />
         <input
-          ref={inputRef}
           value={value}
           onFocus={() => setFocused(true)}
-          onClick={() => setFocused(true)}
           onCompositionStart={() => setComposing(true)}
           onCompositionEnd={() => setComposing(false)}
-          onChange={(event) => { setValue(event.target.value); setFocused(true); }}
+          onChange={(event) => setValue(event.target.value)}
           placeholder={t('搜索作品、标签或番号')}
           aria-label={t('搜索关键词')}
           autoComplete="off"
@@ -178,7 +165,6 @@ export function SearchBox({
             aria-label={t('清除输入')}
             onClick={() => {
               setValue('');
-              setFocused(true);
               setSuggestions([]);
               setResolved([]);
             }}
@@ -186,14 +172,6 @@ export function SearchBox({
             ×
           </button>
         ) : null}
-        <button type="button" className="chip ghost-button" onClick={async () => {
-          try {
-            const text = (await navigator.clipboard.readText()).trim();
-            if (!text) { setFeedback(t('剪贴板没有可粘贴的文字')); return; }
-            setValue(text);
-            commitSearch(text);
-          } catch { setFeedback(t('无法读取剪贴板，请重试或使用系统粘贴菜单')); }
-        }}>{t('粘贴')}</button>
         <button className="primary-link" type="submit">
           {t('搜索')}
         </button>
@@ -220,7 +198,6 @@ export function SearchBox({
         />
       </form>
 
-      {feedback && <p role="status">{feedback}</p>}
       {showDropdown ? (
         <div className="search-combobox-dropdown" role="listbox" aria-label={t('搜索建议')}>
           {resolved.map((item, idx) =>
@@ -249,18 +226,16 @@ export function SearchBox({
                 <button
                   type="button"
                   className="chip ghost-button"
-                  onClick={() => editHistory('clear')}
+                  onClick={() => void prefs.save({ searchHistory: [] })}
                 >
                   {t('清空')}
                 </button>
               </div>
               <div className="tag-row" style={{ margin: 0 }}>
                 {historyItems.map((term) => (
-                  <span key={term} className="search-history-entry">
-                    <button type="button" className="chip" onClick={() => commitSearch(term)}>{term}</button>
-                    <button type="button" className="chip ghost-button" aria-label={t('删除') + ' ' + term}
-                      onClick={() => editHistory('remove', term)}>×</button>
-                  </span>
+                  <button key={term} type="button" className="chip" onClick={() => commitSearch(term)}>
+                    {term}
+                  </button>
                 ))}
               </div>
             </section>
@@ -269,8 +244,8 @@ export function SearchBox({
           {suggestions.length > 0 ? (
             <section>
               {suggestions.map((item) => (
-                <div className="suggestion-actions" key={item.keyword + ':' + item.label}>
                 <button
+                  key={item.keyword + ':' + item.label}
                   type="button"
                   className="search-suggestion-item"
                   onClick={() => commitSearch(item.keyword)}
@@ -280,13 +255,6 @@ export function SearchBox({
                     <small className="muted">{item.subtitle}</small>
                   ) : null}
                 </button>
-                {effectiveSource && item.appendable && <button type="button" className="chip"
-                  aria-label={t('补全并继续输入')} title={t('补全并继续输入')} onClick={() => {
-                    setValue(item.keyword + ' ');
-                    setSuggestions([]);
-                    inputRef.current?.focus();
-                  }}>↖</button>}
-                </div>
               ))}
             </section>
           ) : null}

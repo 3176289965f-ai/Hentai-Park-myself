@@ -45,7 +45,7 @@ android {
     if (signingFile.isFile) {
         val keys = Properties().apply { signingFile.inputStream().use(::load) }
         val official = signingConfigs.create("official") {
-            storeFile = repo.resolve("android/app").resolve(keys.getProperty("storeFile"))
+            storeFile = signingFile.parentFile.resolve("app").resolve(keys.getProperty("storeFile"))
             storePassword = keys.getProperty("storePassword")
             keyAlias = keys.getProperty("keyAlias")
             keyPassword = keys.getProperty("keyPassword")
@@ -60,8 +60,6 @@ android {
         jniLibs.directories.add(generated.get().dir("jniLibs").asFile.path)
         assets.srcDir(runtimeAssets.get().asFile)
         assets.srcDir(layout.buildDirectory.dir("generated/contentAssets").get().asFile)
-        kotlin.directories.add(layout.buildDirectory.dir("generated/androidPlatform/kotlin").get().asFile.path)
-        res.srcDir(layout.buildDirectory.dir("generated/androidPlatform/res").get().asFile)
     }
 }
 androidComponents.onVariants(androidComponents.selector().withBuildType("release")) { variant ->
@@ -143,14 +141,7 @@ val packageContentAssets = tasks.register<Sync>("packageContentAssets") {
     from(repo.resolve("assets/sources")) { include("*.js","index.json"); into("sources") }
     into(layout.buildDirectory.dir("generated/contentAssets"))
 }
-val packageAndroidPlatform = tasks.register<Sync>("packageAndroidPlatform") {
-    from(repo.resolve("android/app/src/main")) {
-        include("kotlin/com/hentaipark/hentai_park/AppInstaller.kt","kotlin/com/hentaipark/hentai_park/NativeCrashLog.kt",
-            "kotlin/com/hentaipark/hentai_park/VoicePlaybackService.kt","res/drawable/ic_launcher_fg.xml","res/xml/update_paths.xml")
-    }
-    into(layout.buildDirectory.dir("generated/androidPlatform"))
-}
-tasks.named("preBuild") { dependsOn(buildCore,buildSourceAssets,prepareSecureStorage,packageContentAssets,packageAndroidPlatform) }
+tasks.named("preBuild") { dependsOn(buildCore,buildSourceAssets,prepareSecureStorage,packageContentAssets) }
 
 dependencies {
     implementation("com.google.crypto.tink:tink-android:1.21.0")

@@ -738,13 +738,9 @@ export function registerDataRoutes(router: FastifyInstance, options: { db: Datab
   router.get('/novel-notes/:source/:workId/:chapterId', async (request) => {
     const p = request.params as Row;
     return {
-      items: (request.query as Row)?.scope === 'work'
-        ? db.prepare(`SELECT n.*,n.end_offset AS endOffset,n.chapter_id AS chapterId,c.title AS chapterTitle
-            FROM novel_notes n JOIN chapters c USING(source,work_id,chapter_id)
-            WHERE n.source=? AND n.work_id=? ORDER BY c.sort,n.chapter_id,n.offset,n.id`)
-            .all(text(p.source), text(p.workId))
-        : db.prepare('SELECT *,end_offset AS endOffset,chapter_id AS chapterId FROM novel_notes WHERE source=? AND work_id=? AND chapter_id=? ORDER BY offset,id')
-            .all(text(p.source), text(p.workId), text(p.chapterId)),
+      items: db
+        .prepare('SELECT * FROM novel_notes WHERE source=? AND work_id=? AND chapter_id=? ORDER BY offset')
+        .all(text(p.source), text(p.workId), text(p.chapterId)),
     };
   });
   router.post(
@@ -780,21 +776,6 @@ export function registerDataRoutes(router: FastifyInstance, options: { db: Datab
         'INSERT INTO novel_notes(id,source,work_id,chapter_id,offset,end_offset,quote,note,bookmark,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
       ).run(id, text(p.source), text(p.workId), text(p.chapterId), start, end, b.quote, b.note, b.bookmark === true ? 1 : 0, now);
       return db.prepare('SELECT * FROM novel_notes WHERE id=?').get(id) ?? { id };
-    }),
-  );
-  router.patch(
-    '/novel-notes/:id',
-    mutate((request) => {
-      const id = text((request.params as Row).id);
-      const {note, version} = request.body as Row;
-      if (typeof note !== 'string' || note.length > 20000 || !Number.isSafeInteger(version)) throw fail();
-      const changed = db.prepare('UPDATE novel_notes SET note=?,version=version+1,updated_at=? WHERE id=? AND version=?')
-        .run(note, new Date().toISOString(), id, Number(version));
-      if (!changed.changes) {
-        if (!db.prepare('SELECT 1 FROM novel_notes WHERE id=?').get(id)) throw fail('NOT_FOUND', 404);
-        throw fail('CONFLICT', 409);
-      }
-      return {updated: true, version: Number(version) + 1};
     }),
   );
   router.delete(

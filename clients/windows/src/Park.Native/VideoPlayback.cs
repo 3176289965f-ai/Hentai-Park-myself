@@ -26,13 +26,6 @@ public sealed class VideoPlayback : IDisposable
             return store.OfflineVideo(key, request);
         }, cancellation);
 
-    public static Task<VideoPlayback> OpenBundleAsync(string databaseFile, ChapterKey key, string id, CancellationToken cancellation) =>
-        OpenSessionAsync(request =>
-        {
-            using var store = ProgressStore.OpenWindowsDatabase(databaseFile);
-            return store.OfflineBundleMedia(key, id, request);
-        }, cancellation);
-
     private static Task<VideoPlayback> OpenSessionAsync(Func<Request, PlaybackSession> open, CancellationToken cancellation) => Task.Run(() =>
     {
         using var request = new Request();

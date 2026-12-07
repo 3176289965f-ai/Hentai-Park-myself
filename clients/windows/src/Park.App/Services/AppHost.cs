@@ -3,9 +3,9 @@ using Park.Core.Configuration;
 using Park.Core.Diagnostics;
 using Park.Core.Filtering;
 using Park.Core.Lifecycle;
+using Park.Core.Models;
 using Park.Core.Localization;
 using Park.Engine.Images;
-using Park.Engine.Media;
 using Park.Engine.Network;
 using Park.Engine.Runtime;
 using Park.Engine.Sources;
@@ -26,51 +26,21 @@ public sealed class AppHost
     public ImagePipeline Images { get; private set; } = null!;
     public WebViewJsEngine JsEngine { get; private set; } = null!;
     public SourceManager Sources { get; private set; } = null!;
-    public LocalMediaProxy MediaProxy { get; private set; } = null!;
+    public SubscriptionChecks Subscriptions { get; private set; } = null!;
     public DesktopShutdown Shutdown { get; private set; } = null!;
 
     public BlockRuleEngine CurrentBlockEngine { get; private set; } = new([]);
 
     private bool _initialized;
 
-    private readonly SemaphoreSlim _restoreGate = new(1,1);
-
-    public async Task<RestoreReport> RestoreBackupAsync(byte[] bytes)
-    {
-        await _restoreGate.WaitAsync();
-        try
-        {
-            await JsEngine.SuspendAsync();
-            foreach (var source in Sources.AllSources) await JsEngine.DisposeRuntimeAsync(source.Key);
-            await Sources.FlushStateAsync();
-            var report = await Backups.RestoreAsync(bytes, json => Sources.ImportBackupJsonAsync(json));
-            if (report.Settings)
-            {
-                L.SetLocale(AppSettings.Instance.Language);
-                RebuildBlockEngine();
-            }
-            return report;
-        }
-        finally
-        {
-            JsEngine.Resume();
-            _restoreGate.Release();
-        }
-    }
-
     public async Task InitializeAsync()
     {
         if (_initialized) return;
         AppPaths.EnsureDirectories();
 
-        await AppLog.Instance.InitializeAsync();
         Database = new ParkDatabase();
         await Database.InitializeAsync();
-
-        Library = new LibraryStore(Database);
-        Backups = new BackupService(Library, () => Sources.ReloadStateAsync());
-        await Backups.RecoverPendingCheckpointsAsync();
-
+        await AppLog.Instance.InitializeAsync();
         await AppSettings.Instance.LoadAsync();
         L.Initialize(AppSettings.Instance.Language);
         RebuildBlockEngine();
@@ -82,6 +52,8 @@ public sealed class AppHost
             if (domain == SettingsDomain.Filter)
                 RebuildBlockEngine();
         };
+
+        Library = new LibraryStore(Database);
 
         Downloads = new DownloadCoordinator(Database);
         Cookies = new SourceCookieStore();
@@ -97,10 +69,29 @@ public sealed class AppHost
 
         Sources = new SourceManager(JsEngine, Http, Cookies);
         await Sources.InitializeAsync();
-
-        MediaProxy = new LocalMediaProxy(Http);
+        Subscriptions = new SubscriptionChecks(Database, Sources);
+        Subscriptions.Start();
+        Backups = new BackupService(Library,Sources.BackupRegistry,
+            async () => {
+                await Subscriptions.StopAsync();
+                await JsEngine.SuspendAsync();
+                await Sources.WaitForWritesAsync();
+            }, () => {
+                JsEngine.Resume();
+                Subscriptions.Start();
+            },async () => {
+                await Cookies.LoadAllAsync();
+                await Sources.ReloadStateAsync();
+                L.SetLocale(AppSettings.Instance.Language);
+                RebuildBlockEngine();
+            });
 
         Downloads.ExecuteAdapter = ExecuteComicDownloadAsync;
+        Downloads.ResolveGame = async (key, token) =>
+        {
+            using var menu = await Sources.GameMenuAsync(key.Source,key.Work,token);
+            return await Sources.ResolveGameAsync(menu,key.Edition,key.Channel,null,token);
+        };
         await Downloads.LoadFromDatabaseAsync();
 
         Shutdown = new DesktopShutdown(
@@ -108,6 +99,7 @@ public sealed class AppHost
             {
                 await Downloads.SuspendAllAsync();
                 await Backups.SuspendAsync();
+                await Subscriptions.StopAsync();
                 await JsEngine.SuspendAsync();
             },
             detach: () => Task.CompletedTask,
@@ -118,14 +110,15 @@ public sealed class AppHost
             },
             stop: async () =>
             {
-                MediaProxy.Dispose();
                 await JsEngine.DisposeAsync();
+                Downloads.CloseGameStore();
                 Http.Dispose();
                 await Database.DisposeAsync();
             },
             resume: () =>
             {
                 JsEngine.Resume();
+                Subscriptions.Start();
                 Backups.Resume();
                 Downloads.ResumeAll();
                 return Task.CompletedTask;
@@ -142,7 +135,8 @@ public sealed class AppHost
 
     private void RebuildBlockEngine()
     {
-        CurrentBlockEngine = new BlockRuleEngine(AppSettings.Instance.BlockedTags, matchTitles: true);
+        var settings = AppSettings.Instance;
+        CurrentBlockEngine = new BlockRuleEngine(settings.BlockedTags, works: settings.BlockedIdentities(false), authors: settings.BlockedIdentities(true));
     }
 
     private async Task ExecuteComicDownloadAsync(DownloadTaskItem task, int pageConcurrency, CancellationToken ct)
@@ -150,7 +144,11 @@ public sealed class AppHost
         Directory.CreateDirectory(task.DirectoryPath);
         var src = Sources.GetSource(task.Work.Source)?.Manifest;
         var pages = await Sources.FetchChapterPagesAsync(task.Work.Source, task.Work.Id, task.ChapterId, ct);
+        if (pages.Count == 0) throw new InvalidDataException();
+        string PagePath(ChapterPage page) => Path.Combine(task.DirectoryPath, $"{page.Index:D4}.img");
+        var missing = pages.Where(page => !File.Exists(PagePath(page))).ToArray();
         task.TotalUnits = pages.Count;
+        task.CompletedUnits = pages.Count - missing.Length;
         Downloads.NotifyProgress();
 
         // Atomic pending.json before page downloads, published to pages.json upon full completion per DEVELOPMENT.md
@@ -160,18 +158,15 @@ public sealed class AppHost
         using var sem = new SemaphoreSlim(pageConcurrency, pageConcurrency);
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
-        var workers = pages.Select(async page =>
+        var workers = missing.Select(async page =>
         {
             await sem.WaitAsync(linkedCts.Token);
             try
             {
-                var filePath = Path.Combine(task.DirectoryPath, $"{page.Index:D4}.img");
-                if (!File.Exists(filePath) && !string.IsNullOrEmpty(page.Url))
-                {
-                    var bytes = await Images.FetchImageBytesAsync(src, page.Url, page.Headers, linkedCts.Token);
-                    await AppPaths.WriteFileAtomicAsync(filePath, bytes, linkedCts.Token);
-                }
-                task.CompletedUnits++;
+                if (string.IsNullOrWhiteSpace(page.Url)) throw new InvalidDataException();
+                var bytes = await Images.FetchImageBytesAsync(src, page.Url, page.Headers, linkedCts.Token);
+                await AppPaths.WriteFileAtomicAsync(PagePath(page), bytes, linkedCts.Token);
+                task.MarkUnitCompleted();
                 Downloads.NotifyProgress();
             }
             catch

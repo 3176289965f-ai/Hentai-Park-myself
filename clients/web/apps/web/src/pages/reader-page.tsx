@@ -1147,13 +1147,6 @@ export function ReaderPage({
     }
   }, [reader?.webPlayer?.playerId, shared.incognito, reader?.category, progressKey, recordVisit, active]);
 
-  useEffect(() => {
-    if (!active || shared.incognito !== false || reader?.mediaKind !== 'novel' || visited.current === progressKey) return;
-    if (reader.source !== source || reader.workId !== workId || reader.chapterId !== chapterId) return;
-    visited.current = progressKey;
-    persistText(reader.textOffset ?? 0);
-  }, [active, shared.incognito, reader, progressKey, source, workId, chapterId, persistText]);
-
   const workHref = '/work/' + [source, workId].map(encodeURIComponent).join('/');
   const offlineTask = reader?.offlineTaskId ?? reader?.partialOfflineTaskId;
 
@@ -1220,7 +1213,7 @@ export function ReaderPage({
           {reader?.webPlayer ? (
             <ControlledWebPlayer key={reader.webPlayer.playerId} player={reader.webPlayer} onRetry={() => setAttempt((value) => value + 1)} />
           ) : reader?.mediaKind === 'novel' ? (
-            <NovelReader key={progressKey} reader={reader} initialOffset={reader.textOffset ?? 0} onOffsetChange={persistText} />
+            <NovelReader reader={reader} initialOffset={reader.textOffset ?? 0} onOffsetChange={persistText} />
           ) : reader?.blocks ? (
             <ArticleContent
               reader={reader}

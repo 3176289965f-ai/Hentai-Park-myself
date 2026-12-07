@@ -1,35 +1,49 @@
+import { DetailTag, DetailTagActions } from './detail-tag-actions.js';
 import { useContext, useEffect, useState, type ReactNode } from 'react';
-import { AdaptiveSheet, EmptyState, StatusMessage, showToast } from '@hentai-park/design-system';
+import { EmptyState, StatusMessage } from '@hentai-park/design-system';
 import { workIdentityKey, type WorkTag } from '@hentai-park/domain-model';
 import { api, type ApiChapter } from '../api.js';
-import { SourceNames, canSearchTag, navigateClick, tagHref } from '../app/app-context.js';
+import { SourceNames, navigateClick } from '../app/app-context.js';
 import { mediaLabels } from '../browse-ui.js';
 import { CategoryEditor, ChapterDownloads } from '../collection-controls.js';
 import { WorkDetails, WorkFacts } from '../content-controls.js';
 import { CoverImage } from '../cover-image.js';
 import { GameResources, TavernSourcePanel } from '../extended-pages.js';
 import { t } from '../i18n.js';
-import { TranslateText, TranslatedTag } from '../language-tools.js';
-import { useBackDismissable, useSharedState } from '../native.js';
+import { TranslateText } from '../language-tools.js';
+import { useBackDismissable } from '../native.js';
 import { StateView, errorMessage, useAsync, useServerVersion } from '../page-ui.js';
-import { PreferenceSettingsContext, usePreferences } from '../preferences.js';
+import { FavoriteButton } from '../shared/favorite-button.js';
 import { TagPackReminder } from '../tag-pack-reminder.js';
+import { useOpenedSubscription } from '../subscription-navigation.js';
 
-import { WorkTags } from '../work-tags.js';
+const NAMESPACE_LABELS: Record<string, string> = {
+  female: '女性标签',
+  male: '男性标签',
+  artist: '画师 / 作者',
+  group: '社团',
+  parody: '原作',
+  character: '角色',
+  language: '语言',
+  cosplayer: '出演',
+  mixed: '混合',
+  other: '其他标签',
+};
 
 export function WorkPage({
   parts,
   directory,
+  requestedChapter,
   navigate,
   renderArticleReader,
 }: {
   parts: string[];
   directory?: string;
-  navigate: (to: string) => void;
+  requestedChapter?: string;
+  navigate: (to: string, replace?: boolean) => void;
   renderArticleReader: (parts: string[]) => ReactNode;
 }) {
   const sourceNames = useContext(SourceNames);
-  const prefs = usePreferences();
   const source = decodeURIComponent(parts[0] ?? '');
   const id = decodeURIComponent(parts[1] ?? '');
   const state = useAsync(
@@ -39,17 +53,23 @@ export function WorkPage({
         work.capabilities.metadataOnly || ['game', 'tavern'].includes(work.mediaKind)
           ? undefined
           : await api.chapters(source, id, { directoryId: directory }, signal);
+      const cursors = new Set<string>();
+      while (requestedChapter && chapters && !chapters.items.some(row => row.chapterId === requestedChapter)) {
+        const next = chapters.page?.nextCursor;
+        if (!next || cursors.has(next)) break;
+        cursors.add(next);
+        const page = await api.chapters(source, id, { directoryId: directory, cursor: next }, signal);
+        chapters.items = chapters.items.concat(page.items);
+        chapters.page = page.page;
+      }
       return [work, chapters] as const;
     },
-    [source, id, directory],
+    [source, id, directory, requestedChapter],
     undefined,
-    { cacheKey: 'work:' + JSON.stringify([source, id, directory]) },
+    { cacheKey: 'work:' + JSON.stringify([source, id, directory, requestedChapter]) },
   );
   const historyVersion = useServerVersion();
   const resume = useAsync(() => api.history({ source, workId: id, resume: true, limit: 1 }), [source, id, historyVersion]);
-  const shared = useSharedState();
-  const collection = shared.collections[workIdentityKey({ source, id })];
-  const favorite = collection?.favorite === true;
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [extra, setExtra] = useState<ApiChapter[]>([]);
@@ -64,6 +84,9 @@ export function WorkPage({
 
   const work = state.data?.[0];
   const chapters = [...(state.data?.[1]?.items ?? []), ...extra];
+  const requested = requestedChapter ? chapters.find(row => row.chapterId === requestedChapter) : undefined;
+  const confirmed = Boolean(work && work.source === source && work.workId === id && !state.refreshing && !state.error);
+  const updateRead = useOpenedSubscription(confirmed && (!requestedChapter || Boolean(requested)));
   const kind = work?.mediaKind;
   const playback = kind === 'video' || kind === 'voice';
   const webVideoOnly = playback && work?.capabilities.webVideo === true && work.capabilities.videos !== true;
@@ -106,6 +129,10 @@ export function WorkPage({
       ? '/work/' + [source, id].map(encodeURIComponent).join('/') + '?directory=' + encodeURIComponent(chapter.chapterId)
       : (chapter.nodeType ? (['audio', 'video'].includes(chapter.nodeType) ? '/watch/' : '/read/') : playback ? '/watch/' : '/read/') +
         [source, id, chapter.chapterId].map(encodeURIComponent).join('/');
+  const requestedHref = confirmed && requested && readable(requested) ? chapterHref(requested) : undefined;
+  useEffect(() => {
+    if (requestedHref) navigate(requestedHref, true);
+  }, [requestedHref, navigate]);
 
   const operate = async (action: () => Promise<unknown>) => {
     setBusy(true);
@@ -120,27 +147,9 @@ export function WorkPage({
     }
   };
 
-  const favoritePreferences = useContext(PreferenceSettingsContext);
-  const [categoryRequest, setCategoryRequest] = useState(0);
-  const toggleFavorite = () => {
-    if (!favorite && favoritePreferences.askCategoryOnFavorite) {
-      setCategoryRequest((value) => value + 1);
-      return;
-    }
-    void operate(async () => {
-      await api.setLibrary({ source, workId: id, favorite: !favorite });
-    });
-  };
-
-  const blockSelectedTag = async (tag: WorkTag) => {
-    const rule = tag.namespace ? `${tag.namespace}:${tag.label}` : tag.label;
-    const current = Array.isArray(prefs.settings.blockedWords) ? (prefs.settings.blockedWords as string[]) : [];
-    if (!current.includes(rule)) {
-      await prefs.save({ blockedWords: [...current, rule] });
-    }
-    setActiveTag(undefined);
-    showToast(t('已加入屏蔽词：') + rule, 'success');
-  };
+  const renderTag = (tag: WorkTag, index: number) => <DetailTag key={index} tag={tag} navigate={navigate} more={() => setActiveTag(tag)} />;
+  const tagSheet = activeTag && <DetailTagActions key={JSON.stringify(activeTag)} tag={activeTag}
+    subscribable={work?.capabilities.subscriptionUpdates === true} navigate={navigate} close={() => setActiveTag(undefined)} />;
 
   const more = () =>
     operate(async () => {
@@ -171,14 +180,7 @@ export function WorkPage({
           >
             {t('站点主页')}
           </a>
-          <button
-            className="chip"
-            aria-pressed={favorite}
-            disabled={busy || !shared.collectionsReady}
-            onClick={toggleFavorite}
-          >
-            {favorite ? t('已收藏') : t('收藏作品')}
-          </button>
+          <FavoriteButton key={workIdentityKey({ source, id })} work={work} className="chip" navigate={navigate} disabled={busy} />
           {canDownload ? (
             <button
               className="chip"
@@ -194,25 +196,14 @@ export function WorkPage({
           ) : null}
         </div>
         {message ? <p role="status">{message}</p> : null}
+        {updateRead.error ? <button className="chip" onClick={updateRead.retry}>{t('标为已读')}</button> : null}
+        {tagSheet}
         {renderArticleReader([source, id, firstReadable.chapterId].map(encodeURIComponent))}
         <details className="detail-secondary">
           <summary>{t('更多')}</summary>
           <CategoryEditor source={source} workId={id} title={work.title} />
           <div className="tag-row">
-            {(work.tags ?? []).map((tag, index) =>
-              canSearchTag(tag) ? (
-                <a
-                  className="chip"
-                  key={index}
-                  href={tagHref(tag)}
-                  onClick={(event) => navigateClick(event, navigate, tagHref(tag))}
-                >
-                  <TranslatedTag source={tag.source} label={tag.label} namespace={tag.namespace} />
-                </a>
-              ) : (
-                <span key={index}>{tag.label}</span>
-              ),
-            )}
+            {(work.tags ?? []).map(renderTag)}
           </div>
           <a className="secondary-link" href={work.sourceUrl} target="_blank" rel="noopener noreferrer">
             {t('打开原站')}
@@ -239,7 +230,7 @@ export function WorkPage({
           source={source}
           workId={id}
           navigate={navigate}
-          readHref={kind === 'comic' && firstReadable ? chapterHref(firstReadable) : undefined}
+          readHref={kind === 'comic' && primaryChapter ? chapterHref(primaryChapter) : undefined}
         />
       </>
     );
@@ -275,6 +266,13 @@ export function WorkPage({
       </>
     );
   }
+
+  const groupedTags = new Map<string, WorkTag[]>();
+  for (const tag of work?.tags ?? []) {
+    const ns = tag.namespace || 'other';
+    groupedTags.set(ns, [...(groupedTags.get(ns) ?? []), tag]);
+  }
+  const hasMultipleNamespaces = groupedTags.size > 1 || (groupedTags.size === 1 && !groupedTags.has('other'));
 
   return (
     <>
@@ -320,22 +318,6 @@ export function WorkPage({
                   {t(' · 编号：')}
                   {typeof work.workCode === 'string' && work.workCode ? work.workCode : work.workId}
                 </p>
-                {Array.isArray(work.authors) && work.authors.length ? (
-                  <p>
-                    {t('作者：')}
-                    {work.authors
-                      .map((author) =>
-                        typeof author === 'string'
-                          ? author
-                          : typeof author?.name === 'string'
-                            ? author.name
-                            : typeof author?.label === 'string'
-                              ? author.label
-                              : t('作者资料暂不可用'),
-                      )
-                      .join(' · ')}
-                  </p>
-                ) : null}
                 {Array.isArray(work.actors) && work.actors.length ? (
                   <p>
                     {t('出演：')}
@@ -380,14 +362,7 @@ export function WorkPage({
                     </a>
                   ) : null}
                   {!work.capabilities.metadataOnly ? (
-                    <button
-                      className="secondary-link"
-                      aria-pressed={favorite}
-                      onClick={toggleFavorite}
-                      disabled={busy || !shared.collectionsReady}
-                    >
-                      {favorite ? t('已收藏') : t('收藏作品')}
-                    </button>
+                    <FavoriteButton key={workIdentityKey({ source, id })} work={work} className="secondary-link" navigate={navigate} disabled={busy} />
                   ) : (
                     <span>{t('资料条目 · 仅供查询原站信息')}</span>
                   )}
@@ -404,9 +379,10 @@ export function WorkPage({
                   </p>
                 ) : null}
                 {message ? <p role="status">{message}</p> : null}
+                {updateRead.error ? <button className="chip" onClick={updateRead.retry}>{t('标为已读')}</button> : null}
 
                 {work.capabilities.onlineGame || work.capabilities.gameResources ? (
-                  <GameResources source={source} workId={id} online={work.capabilities.onlineGame === true} />
+                  <GameResources key={'game:' + workIdentityKey({ source, id })} source={source} workId={id} title={work.title} online={work.capabilities.onlineGame === true} />
                 ) : null}
                 {work.capabilities.tavernAsset ? <TavernSourcePanel source={source} workId={id} /> : null}
 
@@ -417,8 +393,6 @@ export function WorkPage({
                     source={source}
                     workId={id}
                     title={work.title}
-                    openRequest={categoryRequest}
-                    favoriteOnSave={categoryRequest > 0 && !favorite}
                   />
                 ) : null}
               </div>
@@ -433,9 +407,24 @@ export function WorkPage({
                 </details>
               ) : null}
 
-              <WorkTags key={workIdentityKey({ source, id })} tags={work.tags ?? []}
-                maxTerms={work.tagSearchMaxTerms} maxLength={work.tagSearchMaxLength}
-                navigate={navigate} onMenu={setActiveTag} />
+              {hasMultipleNamespaces ? (
+                <div style={{ display: 'grid', gap: 12, marginBlock: 16 }}>
+                  {[...groupedTags.entries()].map(([ns, tags]) => (
+                    <div key={ns} style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' }}>
+                      <small className="muted" style={{ minWidth: 72, fontWeight: 600 }}>
+                        {t(NAMESPACE_LABELS[ns] ?? ns)}
+                      </small>
+                      <div className="tag-row" style={{ margin: 0, flex: 1 }}>
+                        {tags.map(renderTag)}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="tag-row">
+                  {(work.tags ?? []).map(renderTag)}
+                </div>
+              )}
 
               <details className="detail-secondary">
                 <summary>{t('更多')}</summary>
@@ -446,32 +435,7 @@ export function WorkPage({
               </details>
             </section>
 
-            {activeTag ? (
-              <AdaptiveSheet
-                open={Boolean(activeTag)}
-                title={activeTag.namespace ? `${activeTag.namespace}:${activeTag.label}` : activeTag.label}
-                closeLabel={t('关闭')}
-                onClose={() => setActiveTag(undefined)}
-              >
-                <div className="action-row">
-                  {canSearchTag(activeTag) ? (
-                    <a
-                      className="primary-link"
-                      href={tagHref(activeTag)}
-                      onClick={(e) => {
-                        setActiveTag(undefined);
-                        navigateClick(e, navigate, tagHref(activeTag));
-                      }}
-                    >
-                      {t('搜索此标签')}
-                    </a>
-                  ) : null}
-                  <button type="button" className="button danger-action" onClick={() => void blockSelectedTag(activeTag)}>
-                    {t('屏蔽此标签')}
-                  </button>
-                </div>
-              </AdaptiveSheet>
-            ) : null}
+            {tagSheet}
 
             {!work.capabilities.metadataOnly &&
             !webVideoOnly &&
@@ -551,7 +515,7 @@ export function WorkPage({
               source={source}
               workId={id}
               navigate={navigate}
-              readHref={kind === 'comic' && firstReadable ? chapterHref(firstReadable) : undefined}
+              readHref={kind === 'comic' && primaryChapter ? chapterHref(primaryChapter) : undefined}
             />
           </>
         ) : null}

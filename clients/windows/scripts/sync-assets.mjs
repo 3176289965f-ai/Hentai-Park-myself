@@ -1,7 +1,5 @@
 import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { createHash } from 'node:crypto';
-import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
@@ -68,21 +66,6 @@ await mkdir(assetsOut, { recursive: true });
 for (const folder of ['runtime', 'sources', 'i18n', 'tag_translations', 'worldbook_terms']) {
   await cp(join(repoRoot, 'assets', folder), join(assetsOut, folder), { recursive: true });
 }
-// Bundle the declared manifest with the exact script used to derive it. Runtime
-// registration supplies capabilities and domains even for template-based plugins.
-const sourcesDir = join(assetsOut, 'sources');
-const sourceIndex = JSON.parse(await readFile(join(sourcesDir, 'index.json'), 'utf8'));
-const runtime = new vm.Script(await readFile(join(assetsOut, 'runtime/park_runtime.js'), 'utf8'));
-for (const entry of sourceIndex.sources) {
-  const bytes = await readFile(join(sourcesDir, entry.file ?? entry.key + '.js'));
-  const context = vm.createContext({});
-  runtime.runInContext(context, {timeout: 1000});
-  new vm.Script(bytes.toString('utf8')).runInContext(context, {timeout: 1000});
-  entry.manifest = JSON.parse(vm.runInContext('JSON.stringify(Park.manifest(' + JSON.stringify(entry.key) + '))', context, {timeout: 1000}));
-  entry.scriptSha256 = createHash('sha256').update(bytes).digest('hex');
-}
-await writeFile(join(sourcesDir, 'index.json'), JSON.stringify(sourceIndex));
-
 await cp(join(windowsRoot, 'locales'), join(assetsOut, 'windows-locales'), { recursive: true });
 await cp(join(repoRoot, 'LICENSE'), join(assetsOut, 'LICENSE'));
 await cp(join(repoRoot, 'docs/licenses'), join(assetsOut, 'licenses'), { recursive: true });

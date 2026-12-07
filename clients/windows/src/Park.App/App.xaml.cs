@@ -24,13 +24,6 @@ public partial class App : Application
     {
         await AppHost.Instance.InitializeAsync();
         _window = new MainWindow();
-        _window.Activated += async (_, e) =>
-        {
-            if (e.WindowActivationState == WindowActivationState.Deactivated) return;
-            try { await AppHost.Instance.Backups.CheckScheduleAsync(); }
-            catch (Exception) { AppLog.Instance.Record(new Dictionary<string, object?> {
-                ["event"]="backup", ["stage"]="automatic", ["outcome"]="failed" }); }
-        };
         _window.Activate();
     }
 

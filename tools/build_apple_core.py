@@ -25,17 +25,9 @@ def run(*args, env=None, cwd=ROOT):
 
 def apple_identity():
     version = re.search(r'^version:\s*(\d+\.\d+\.\d+)\+(\d+)\s*$', (ROOT / 'pubspec.yaml').read_text(encoding='utf8'), re.M)
-    identifiers = set()
-    for name in ('Debug', 'Release'):
-        config = (ROOT / 'ios/Flutter' / (name + '.xcconfig')).read_text(encoding='utf8')
-        match = re.search(r'^PRODUCT_BUNDLE_IDENTIFIER\s*=\s*([A-Za-z0-9.-]+)\s*$', config, re.M)
-        if match:
-            identifiers.add(match[1])
-        else:
-            raise ValueError('原 iOS 配置缺少 Bundle ID')
-    if not version or len(identifiers) != 1:
-        raise ValueError('应用版本或原 iOS 安装身份不一致')
-    return f'PRODUCT_BUNDLE_IDENTIFIER = {identifiers.pop()}\nMARKETING_VERSION = {version[1]}\nCURRENT_PROJECT_VERSION = {version[2]}\n'
+    if not version:
+        raise ValueError('缺少应用版本和构建号')
+    return f'MARKETING_VERSION = {version[1]}\nCURRENT_PROJECT_VERSION = {version[2]}\n'
 
 
 def source_resources(destination):
@@ -125,7 +117,7 @@ def build(stage):
         verify_resources(resources, bundled)
         with (contents / 'Info.plist').open('rb') as info:
             metadata = plistlib.load(info)
-        if (metadata['DTPlatformName'] != sdk or metadata['CFBundleIdentifier'] != identity['PRODUCT_BUNDLE_IDENTIFIER']
+        if (metadata['DTPlatformName'] != sdk or metadata['CFBundleIdentifier'] != 'com.hentaipark.hentaiPark'
                 or metadata['CFBundleShortVersionString'] != identity['MARKETING_VERSION']
                 or metadata['CFBundleVersion'] != identity['CURRENT_PROJECT_VERSION']):
             raise ValueError('应用目标平台、安装身份或版本与构建配置不一致')

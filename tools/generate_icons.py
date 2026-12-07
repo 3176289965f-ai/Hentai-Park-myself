@@ -43,7 +43,7 @@ def save(path, size):
 
 save(ROOT / 'assets/branding/app_icon.png', SIZE)
 for density, size in (('mdpi', 48), ('hdpi', 72), ('xhdpi', 96), ('xxhdpi', 144), ('xxxhdpi', 192)):
-    save(ROOT / f'android/app/src/main/res/mipmap-{density}/ic_launcher.png', size)
+    save(ROOT / f'clients/android/app/src/main/res/mipmap-{density}/ic_launcher.png', size)
 # 单色资源只保留书本轮廓，播放符号镂空；不能把彩色卡片当作 alpha 蒙版。
 mono = '''<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
@@ -52,9 +52,9 @@ mono = '''<?xml version="1.0" encoding="utf-8"?>
         android:pathData="M30,38 C38,35 46,35 53,40 L53,72 C46,67 38,67 30,70 Z M78,38 C70,35 62,35 55,40 L55,72 C62,67 70,67 78,70 Z M61,47 L71,54 L61,61 Z"/>
 </vector>
 '''
-(ROOT / 'android/app/src/main/res/drawable/ic_launcher_mono.xml').write_text(
+(ROOT / 'clients/android/app/src/main/res/drawable/ic_launcher_mono.xml').write_text(
     mono, encoding='utf-8', newline='\n')
-catalog = ROOT / 'ios/Runner/Assets.xcassets/AppIcon.appiconset'
+catalog = ROOT / 'clients/apple/App/Assets.xcassets/AppIcon.appiconset'
 if catalog.exists():
     for entry in json.loads((catalog / 'Contents.json').read_text(encoding='utf-8'))['images']:
         points = float(entry['size'].split('x')[0])

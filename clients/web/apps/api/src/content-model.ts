@@ -13,7 +13,7 @@ export function publicMetadata(value:ContentRow):ContentRow {
  const out:ContentRow={};
  for(const key of ['authors','actors','editions'])if(value[key]!==undefined)out[key]=strings(value[key]);
  for(const key of ['workCode','subtitle','releaseDate','director','studio','publisher','uploader','language','uploaded','badge','badgeColor','size','tavernKind','voiceMediaForm','voiceLanguageStatus'])if(value[key]!==undefined)out[key]=contentText(value[key],4096,true);
- for(const key of ['pages','likes','views','comments','thumbnailsTotal','coverAspect','tagSearchMaxTerms','tagSearchMaxLength'])if(value[key]!==undefined){if(typeof value[key]!=='number'||!Number.isFinite(value[key])||Number(value[key])<0)throw contentError();out[key]=value[key];}
+ for(const key of ['pages','likes','views','comments','thumbnailsTotal','coverAspect'])if(value[key]!==undefined){if(typeof value[key]!=='number'||!Number.isFinite(value[key])||Number(value[key])<0)throw contentError();out[key]=value[key];}
  if(value.rating!==undefined&&value.rating!==''){const rating=typeof value.rating==='string'&&/^\d+(?:\.\d+)?$/.test(value.rating.trim())?Number(value.rating):value.rating;if(typeof rating!=='number'||!Number.isFinite(rating)||rating<0)throw contentError();out.rating=rating;}
  for(const key of ['contentDomain','contentRating','coverRating'])if(value[key]!==undefined)out[key]=contentText(value[key],100,true);
  if(value.isNsfw!==undefined){if(typeof value.isNsfw!=='boolean')throw contentError();out.isNsfw=value.isNsfw;}

@@ -1,4 +1,4 @@
-import {readdir,readFile,stat,unlink} from 'node:fs/promises';
+import {readdir,readFile,stat} from 'node:fs/promises';
 import {Maintenance} from './maintenance.js';
 import {validatePreferences,preferenceDefaults} from '@hentai-park/domain-model';
 import {stableContentUrl} from './content-model.js';
@@ -348,36 +348,8 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
         registerDataRoutes(router,{daemon,db:db.db,downloadDir:options.downloadDir??join(dataDirectory,'downloads')});
         async function snapshotSourceSettings(){let settingsSnapshots:Record<string,{settings:Row;updatedAt:string}>|undefined;if(options.sourceOperations){settingsSnapshots={};for(const row of db.db.prepare('SELECT source,settings_json,updated_at FROM source_settings').all())settingsSnapshots[String(row.source)]={settings:JSON.parse(String(row.settings_json)),updatedAt:String(row.updated_at)};for(const row of db.db.prepare('SELECT source,account_json,updated_at FROM source_accounts').all()){const state=JSON.parse(String(row.account_json));if(state.settings&&(!settingsSnapshots[String(row.source)]||String(row.updated_at)>=settingsSnapshots[String(row.source)]!.updatedAt))settingsSnapshots[String(row.source)]={settings:state.settings,updatedAt:String(row.updated_at)};}for(const record of options.sourceOperations.host.registry.list()){const current=await options.sourceOperations.host.getSettings(record.source),pending=settingsSnapshots[record.source];if(!pending||current.version>0&&current.updatedAt>pending.updatedAt)settingsSnapshots[record.source]={settings:current.settings,updatedAt:current.updatedAt};}}return settingsSnapshots;}
         if(options.sourceOperations){const packages=new SourcePackages(options.sourceOperations.host,join(dataDirectory,'plugin-management'));registerSourceManagementRoutes(router,options.sourceOperations,{restorePrivate:source=>catalog?.restorePrivate(source)??Promise.resolve(),signal,write:sourceWrite,packages});if(options.dataDirectory&&catalog){const maintenance=new Maintenance(db.db,dataDirectory,signal=>catalog.checkLibraryUpdates(signal),signal=>packages.checkOfficial(signal),options.notifyControl,async()=>exportBackup(db.db,undefined,undefined,await snapshotSourceSettings()));app.addHook('onReady',async()=>maintenance.start());app.addHook('preClose',()=>maintenance.stop());}}
-        const automaticBackups = join(dataDirectory, 'automatic-backups');
-        const backupName = /^backup-\d+-[a-f0-9-]+\.json$/;
-        function automaticBackupPath(request: {params: unknown}) {
-            const name = String((request.params as Query).name);
-            if (!backupName.test(name)) throw bad('Invalid backup');
-            return {name, path: join(automaticBackups, name)};
-        }
-        router.get('/maintenance/backups', async () => {
-            try {
-                const entries = await readdir(automaticBackups, {withFileTypes: true});
-                return {items: entries.filter(entry => entry.isFile() && backupName.test(entry.name)).map(entry => entry.name).sort().reverse()};
-            } catch (error) {
-                if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {items: []};
-                throw error;
-            }
-        });
-        router.get('/maintenance/backups/:name', async (request, reply) => {
-            const {name, path} = automaticBackupPath(request);
-            const body = await readFile(path).catch(() => { throw notFound('Backup not found'); });
-            return reply.type('application/json').header('content-disposition', 'attachment; filename="' + name + '"').send(body);
-        });
-        router.delete('/maintenance/backups/:name', async request => {
-            const {path} = automaticBackupPath(request);
-            try {
-                await unlink(path);
-            } catch (error) {
-                if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-            }
-            return {requestId: request.id};
-        });
+        router.get('/maintenance/backups',async()=>{const names=await readdir(join(dataDirectory,'automatic-backups')).catch(()=>[]);return {items:names.filter(name=>/^backup-\d+-[a-f0-9-]+\.json$/.test(name)).sort().reverse()};});
+        router.get('/maintenance/backups/:name',async(request,reply)=>{const name=String((request.params as Query).name);if(!/^backup-\d+-[a-f0-9-]+\.json$/.test(name))throw bad('Invalid backup');const body=await readFile(join(dataDirectory,'automatic-backups',name)).catch(()=>{throw notFound('Backup not found');});return reply.type('application/json').header('content-disposition','attachment; filename="'+name+'"').send(body);});
         router.get('/maintenance',async()=>({backup:readSetting('maintenanceBackup'),library:readSetting('maintenanceLibrary'),sources:readSetting('maintenanceSource')}));
         router.get('/maintenance/storage',async()=>{
           const backups=await readdir(join(dataDirectory,'automatic-backups')).catch(()=>[]);
@@ -606,13 +578,12 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
         });
         router.get('/downloads', async (request) => {
           const {limit, offset} = pageArgs(request);
-          const rows = db.db.prepare(`SELECT t.*, w.media_kind, w.title AS work_title, w.cover, w.metadata_json, w.category AS content_domain, collection.category_ids_json,
+          const rows = db.db.prepare(`SELECT t.*, w.media_kind, w.title AS work_title, w.cover, w.metadata_json,
               c.title AS chapter_title, c.sort AS chapter_sort,
               COALESCE(h.updated_at,c.progress_updated_at) AS last_read_at
             FROM download_tasks t
             LEFT JOIN works w ON w.source=t.source AND w.work_id=t.work_id
             LEFT JOIN chapters c ON c.source=t.source AND c.work_id=t.work_id AND c.chapter_id=t.chapter_id
-            LEFT JOIN work_collections collection ON collection.source=t.source AND collection.work_id=t.work_id
             LEFT JOIN history h ON h.source=t.source AND h.work_id=t.work_id AND h.chapter_id=t.chapter_id
             ORDER BY t.created_at DESC, t.task_id LIMIT ? OFFSET ?`).all(limit, offset) as Row[];
           const sid = sessions.id(request);
@@ -622,7 +593,7 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
               source:row.source, workId:row.work_id, cover:row.cover, coverAvailable:meta.coverAvailable,
               presentation:meta.presentation,
             }, sid) : {};
-            return {...mapDownload(row), contentDomain:row.content_domain, categoryIds:JSON.parse(String(row.category_ids_json ?? '[]')), coverAuthorization:(work as Row).coverAuthorization,
+            return {...mapDownload(row), coverAuthorization:(work as Row).coverAuthorization,
               lastReadAt:row.last_read_at, chapterSort:row.chapter_sort};
           });
           return {items, page:{limit, nextCursor:nextCursor(offset, rows.length, limit)}, requestId:request.id};
@@ -711,48 +682,6 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
           for (const row of rows) merged[String(row.key)] = JSON.parse(String(row.value_json));
           return merged;
         };
-        router.post('/settings/search-history', async (request, reply) => {
-            const body = bodyObject(request.body);
-            const scope = body.scope;
-            if (!Array.isArray(scope) || !(scope.length === 1 && scope[0] === 'all' ||
-                scope.length === 2 && ['domain', 'source'].includes(scope[0]) &&
-                typeof scope[1] === 'string' && scope[1].trim() && scope[1].length <= 256)) throw bad('Invalid search scope');
-            const operation = body.operation;
-            if (operation !== 'remember' && operation !== 'remove' && operation !== 'clear') throw bad('Invalid history operation');
-            const term = typeof body.term === 'string' ? body.term.trim() : '';
-            if (operation !== 'clear' && (!term || term.length > 4096)) throw bad('Invalid search term');
-            return idempotent(db, request, reply, 'settings.search-history', body, {scope, operation, term}, () => {
-                if (operation === 'remember' && readSetting('incognito') === true) return {changed:false};
-                const stored = readSetting('searchHistories') ?? {};
-                if (typeof stored !== 'object' || Array.isArray(stored)) throw bad('Invalid stored search history');
-                const buckets = {...stored};
-                const all = JSON.stringify(['all']);
-                const key = JSON.stringify(scope);
-                const strings = (items:unknown): string[] => {
-                    if (items === undefined) return [];
-                    if (!Array.isArray(items) || items.some(word => typeof word !== 'string')) throw bad('Invalid stored search entries');
-                    return items as string[];
-                };
-                const legacy = readSetting('searchHistory');
-                if (legacy !== undefined) {
-                    buckets[all] = [...new Set([...strings(buckets[all]), ...strings(legacy)].map(word => word.trim()).filter(Boolean))].slice(0, 30);
-                }
-                const before = strings(buckets[key]);
-                const after = operation === 'clear' ? [] : before.filter(word => word !== term);
-                if (operation === 'remember') after.unshift(term);
-                if (after.length) buckets[key] = after.slice(0,30);
-                else delete buckets[key];
-                if (legacy === undefined && JSON.stringify(stored) === JSON.stringify(buckets)) return {changed:false};
-                const version = Number(readSetting('__version') ?? 0) + 1;
-                const now = new Date().toISOString();
-                const upsert = db.db.prepare('INSERT INTO app_settings(key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at');
-                upsert.run('searchHistories', JSON.stringify(buckets), now);
-                db.db.prepare('DELETE FROM app_settings WHERE key=?').run('searchHistory');
-                upsert.run('__version', JSON.stringify(version), now);
-                appendEvent(db,'account.updated','account','app',{keys:['searchHistories','searchHistory'],version});
-                return {changed:true};
-            });
-        });
         router.get('/settings', async (request) => { const versionRow = db.db.prepare("SELECT value_json FROM app_settings WHERE key='__version'").get() as Row | undefined; return { settings: readMergedSettings(), version: versionRow ? Number(JSON.parse(String(versionRow.value_json))) : 0, requestId: request.id }; });
         router.patch('/settings', async (request, reply) => { const body = bodyObject(request.body); const supplied = body.settings === undefined ? Object.fromEntries(Object.entries(body).filter(([key]) => !['requestKey', 'version'].includes(key))) : body.settings; if (!supplied || typeof supplied !== 'object' || Array.isArray(supplied) || Object.keys(supplied as Row).length > 128)
             throw bad('settings is invalid'); jsonValue(supplied, 'settings', 256000); const suppliedSettings = supplied as Row;if(Array.isArray(suppliedSettings.blockedAuthors)){const previous=readSetting('blockedAuthorWorks'),links={...(previous&&typeof previous==='object'?previous as Row:{}),...(suppliedSettings.blockedAuthorWorks&&typeof suppliedSettings.blockedAuthorWorks==='object'?suppliedSettings.blockedAuthorWorks as Row:{})};for(const author of suppliedSettings.blockedAuthors){if(typeof author!=='string')continue;const known=db.db.prepare('SELECT * FROM works').all().map(row=>mapWork(row as Row)).filter(work=>isWorkBlocked(work,{blockedAuthors:[author]})).map(work=>String(work.source)+':'+String(work.workId));links[author]=[...new Set([...(Array.isArray(links[author])?links[author] as string[]:[]),...known])];}suppliedSettings.blockedAuthorWorks=links;}try{validatePreferences(suppliedSettings);}catch{throw bad('settings is invalid');}for(const key of ['homeSourceOrder','homeHiddenSources']){const value=suppliedSettings[key];if(value!==undefined&&(!Array.isArray(value)||value.length>1000||value.some(item=>typeof item!=='string'||!item.trim()||item.length>256||CONTROL.test(item))||new Set(value).size!==value.length))throw bad(key+' is invalid');}for(const key of ['siteConcurrency','taskConcurrency','pageConcurrency'])if(suppliedSettings[key]!==undefined)integer(suppliedSettings[key],key,1,16);if(suppliedSettings.subscriptionIntervalMs!==undefined)integer(suppliedSettings.subscriptionIntervalMs,'subscriptionIntervalMs',60000,86400000);if(suppliedSettings.language!==undefined&&!['','zh-Hans','zh-Hant','en','ja','ko','es','ru','ar'].includes(String(suppliedSettings.language)))throw bad('language is invalid');if(suppliedSettings.novelSpeechRate!==undefined&&(typeof suppliedSettings.novelSpeechRate!=='number'||!Number.isFinite(suppliedSettings.novelSpeechRate)||suppliedSettings.novelSpeechRate<0.5||suppliedSettings.novelSpeechRate>2))throw bad('novelSpeechRate is invalid');for(const key of ['blockedAuthors','blockedWorks'])if(suppliedSettings[key]!==undefined&&(!Array.isArray(suppliedSettings[key])||(suppliedSettings[key] as unknown[]).length>1000||(suppliedSettings[key] as unknown[]).some(value=>typeof value!=='string'||!value.trim()||value.length>1024||CONTROL.test(value))))throw bad(key+' is invalid');if(suppliedSettings.blockedWords!==undefined&&(!Array.isArray(suppliedSettings.blockedWords)||suppliedSettings.blockedWords.length>1000||suppliedSettings.blockedWords.some(word=>typeof word!=='string'||word.length>256||CONTROL.test(word))))throw bad('blockedWords is invalid');if(Array.isArray(suppliedSettings.blockedWords))for(const word of suppliedSettings.blockedWords){try{parseBlockRule(String(word));}catch{throw bad('blockedWords is invalid');}}for(const key of ['incognito','coverBlur','notificationsEnabled','contentTranslationEnabled','hidePreviews','subscriptionsEnabled'])if(suppliedSettings[key]!==undefined&&typeof suppliedSettings[key]!=='boolean')throw bad(key+' is invalid');if(suppliedSettings.theme!==undefined&&!['light','dark','system'].includes(String(suppliedSettings.theme)))throw bad('theme is invalid'); if (suppliedSettings.ageConfirmed !== undefined && typeof suppliedSettings.ageConfirmed !== 'boolean')
@@ -767,20 +696,21 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
           let snapshots:Record<string,Row>|undefined;
           if(options.sourceOperations&&(include?.includes('accounts')||include?.includes('cookies'))){snapshots={};for(const row of db.db.prepare('SELECT source,account_json FROM source_accounts').all())snapshots[String(row.source)]=JSON.parse(String(row.account_json));for(const record of options.sourceOperations.host.registry.list()){const state=await options.sourceOperations.host.exportPrivateState(record.source,{includeAccounts:include.includes('accounts'),includeCookies:include.includes('cookies')});snapshots[record.source]={...state,...snapshots[record.source]};}}
           const settingsSnapshots=(!include||include.includes('sourceSettings'))?await snapshotSourceSettings():undefined;
-          const backup=exportBackup(db.db,include,snapshots,settingsSnapshots);
+          const backup=exportBackup(db.db,include,snapshots,settingsSnapshots,include?.includes('tavernConnectionSecrets')?await special?.connections.exportSecrets():undefined);
           if(Buffer.byteLength(JSON.stringify(backup))>128*1024*1024-4096)throw Object.assign(bad('Backup exceeds 128MiB; export fewer partitions'),{statusCode:413});
           return backup;
         };
         router.post('/backup/export',async(request)=>{const body=bodyObject(request.body,true);if(body.include!==undefined&&(!Array.isArray(body.include)||body.include.some(value=>typeof value!=='string')))throw bad('include is invalid');return buildBackupPayload(body.include as string[]|undefined);});
         router.get('/backup/export-file',async(request,reply)=>{const q=queryObject(request);const include=typeof q.include==='string'&&q.include?q.include.split(','):undefined;const backup=await buildBackupPayload(include);const buf=encodeParkbak(backup);const stamp=new Date().toISOString().slice(0,10);return reply.type('application/gzip').header('content-disposition',`attachment; filename="hentai-park-${stamp}.parkbak"`).send(buf);});
+        const connectionSecrets=async(backup:unknown)=>{const rows=bodyObject(backup).tavernConnectionSecrets;if(rows===undefined)return undefined;if(!special){if(Array.isArray(rows)&&rows.length===0)return [];throw bad('Model credential storage is unavailable');}return special.connections.prepareEncryptedSecrets(rows);};
         const unpackIncomingBackup=(request:FastifyRequest):{body:Row;normalized:Row}=>{
           if(Buffer.isBuffer(request.body)){return {body:{requestKey:request.headers['idempotency-key']},normalized:normalizeIncomingBackup(request.body,db.db)};}
           const body=bodyObject(request.body);
           if(typeof body.parkbakBase64==='string'){return {body,normalized:normalizeIncomingBackup(Buffer.from(body.parkbakBase64,'base64'),db.db)};}
           return {body,normalized:normalizeIncomingBackup(body.backup,db.db)};
         };
-        router.post('/backup/import/preview',{bodyLimit:128*1024*1024},async(request)=>{if(!Buffer.isBuffer(request.body)){const body=bodyObject(request.body);if(Object.keys(body).some(key=>!['backup','parkbakBase64'].includes(key)))throw bad('Unexpected preview field');}const {normalized}=unpackIncomingBackup(request);await preparePrivateBackup(db.db,normalized,validatePrivateState);return {...previewBackupImport(db.db,normalized),requestId:request.id};});
-        router.post('/backup/import',{bodyLimit:128*1024*1024},async(request,reply)=>{const {body,normalized}=unpackIncomingBackup(request);await preparePrivateBackup(db.db,normalized,validatePrivateState);return idempotent(db,request,reply,'backup.import',body,normalized,()=>{const result=importBackup(db.db,normalized);appendEvent(db,'account.updated','account','app',{restored:true});return {...result,requestId:request.id};});});
+        router.post('/backup/import/preview',{bodyLimit:128*1024*1024},async(request)=>{if(!Buffer.isBuffer(request.body)){const body=bodyObject(request.body);if(Object.keys(body).some(key=>!['backup','parkbakBase64'].includes(key)))throw bad('Unexpected preview field');}const {normalized}=unpackIncomingBackup(request);await preparePrivateBackup(db.db,normalized,validatePrivateState);const encrypted=await connectionSecrets(normalized);return {...previewBackupImport(db.db,normalized,encrypted),requestId:request.id};});
+        router.post('/backup/import',{bodyLimit:128*1024*1024},async(request,reply)=>{const {body,normalized}=unpackIncomingBackup(request);await preparePrivateBackup(db.db,normalized,validatePrivateState);const encrypted=await connectionSecrets(normalized);return idempotent(db,request,reply,'backup.import',body,normalized,()=>{const result=importBackup(db.db,normalized,encrypted);appendEvent(db,'account.updated','account','app',{restored:true});return {...result,requestId:request.id};});});
         router.get('/diagnostics', async (request) => { const sourceCount = Number((db.db.prepare('SELECT COUNT(*) AS count FROM source_registry').get() as Row).count); const taskCount = Number((db.db.prepare("SELECT COUNT(*) AS count FROM download_tasks WHERE status NOT IN ('completed','cancelled')").get() as Row).count); return { api: { status: 'ok' }, database: { status: 'ok', userVersion: Number((db.db.prepare('PRAGMA user_version').get() as Row).user_version) }, worker: options.workerStatus?.() ?? 'unknown', sources: { count: sourceCount }, downloads: { pending: taskCount }, runtime:options.runtimeDiagnostics?.(), sensitiveFieldsRedacted: true, requestId: request.id }; });
         router.get('/diagnostics/logs', async (request) => { const q = queryObject(request); const limit = q.limit === undefined ? 200 : integer(q.limit, 'limit', 1, 500); return { items: await logger.list(limit), sensitiveFieldsRedacted: true, requestId: request.id }; });
         router.delete('/diagnostics/logs', async (request) => { await logger.clear(); return { cleared: true, requestId: request.id }; });

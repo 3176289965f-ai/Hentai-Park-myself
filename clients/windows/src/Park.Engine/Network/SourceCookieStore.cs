@@ -1,7 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Text.Json;
-using System.Text.Json.Nodes;
+using Park.Core.Lifecycle;
 using Park.Core.Configuration;
 
 namespace Park.Engine.Network;
@@ -14,8 +14,7 @@ public sealed record StoredCookie(
     bool Secure,
     bool HttpOnly,
     long? ExpiresAtMs,
-    bool HostOnly = true,
-    string? SameSite = null);
+    bool HostOnly=false);
 
 /// <summary>
 /// Strictly partitioned cookie jar per source plugin.
@@ -25,11 +24,23 @@ public sealed class SourceCookieStore
 {
     private readonly ConcurrentDictionary<string, List<StoredCookie>> _partitions = new(StringComparer.Ordinal);
     private readonly Lock _sync = new();
+    private readonly SerialExecutor _edits = new();
+    private readonly Dictionary<string, CancellationTokenSource> _sessions = new(StringComparer.Ordinal);
 
-    public async Task LoadAllAsync(CancellationToken ct = default)
+    internal CancellationToken Session(string partition)
     {
-        _partitions.Clear();
+        lock (_sync)
+        {
+            if (!_sessions.TryGetValue(partition, out var session))
+                _sessions[partition] = session = new CancellationTokenSource();
+            return session.Token;
+        }
+    }
+
+    public Task LoadAllAsync(CancellationToken ct = default) => _edits.RunAsync(async () =>
+    {
         AppPaths.EnsureDirectories();
+        var loaded = new Dictionary<string,List<StoredCookie>>(StringComparer.Ordinal);
         foreach (var file in Directory.EnumerateFiles(AppPaths.CookiesDir, "*.json"))
         {
             var partition = Path.GetFileNameWithoutExtension(file);
@@ -37,40 +48,58 @@ public sealed class SourceCookieStore
             {
                 var raw = await File.ReadAllTextAsync(file, ct).ConfigureAwait(false);
                 var list = JsonSerializer.Deserialize<List<StoredCookie>>(raw) ?? [];
-                _partitions[partition] = PruneExpired(list);
+                loaded[partition] = PruneExpired(list);
             }
-            catch
+            catch (Exception ex) when (ex is IOException or JsonException)
             {
                 // Ignore damaged cache file
             }
         }
-    }
+        CancellationTokenSource[] previous;
+        lock (_sync)
+        {
+            previous = _sessions.Values.ToArray();
+            _sessions.Clear();
+            _partitions.Clear();
+            foreach (var (key, values) in loaded) _partitions[key] = values;
+        }
+        foreach (var session in previous) { session.Cancel(); session.Dispose(); }
+    });
 
     public Dictionary<string, string> GetCookies(string partition, Uri uri)
     {
-        return Applicable(partition, uri).GroupBy(c => c.Name, StringComparer.Ordinal)
-            .ToDictionary(group => group.Key, group => group.First().Value, StringComparer.Ordinal);
-    }
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
 
-    private StoredCookie[] Applicable(string partition, Uri uri)
-    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var isHttps = string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+        var host = uri.Host.ToLowerInvariant();
+        var reqPath = string.IsNullOrEmpty(uri.AbsolutePath) ? "/" : uri.AbsolutePath;
+
         lock (_sync)
         {
-            if (!_partitions.TryGetValue(partition, out var list)) return [];
-            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            return list.Where(c => (c.ExpiresAtMs is null || c.ExpiresAtMs > now) &&
-                (!c.Secure || uri.Scheme == "https") &&
-                (c.HostOnly ? string.Equals(uri.Host,c.Domain,StringComparison.OrdinalIgnoreCase) : DomainMatches(uri.Host,c.Domain)) &&
-                (uri.AbsolutePath == c.Path || uri.AbsolutePath.StartsWith(c.Path.EndsWith('/') ? c.Path : c.Path + "/",StringComparison.Ordinal)))
-                .OrderByDescending(c => c.Path.Length).ToArray();
+            if (!_partitions.TryGetValue(partition, out var list)) return result;
+            foreach (var c in list)
+            {
+                if (c.ExpiresAtMs is { } exp && exp <= now) continue;
+                if (c.Secure && !isHttps) continue;
+                if (c.HostOnly ? !string.Equals(host,c.Domain,StringComparison.OrdinalIgnoreCase) : !DomainMatches(host,c.Domain)) continue;
+                if (!reqPath.StartsWith(c.Path,StringComparison.Ordinal) ||
+                    (reqPath.Length>c.Path.Length && !c.Path.EndsWith('/') && reqPath[c.Path.Length]!='/')) continue;
+                result[c.Name] = c.Value;
+            }
         }
+        return result;
     }
 
-    public string BuildCookieHeader(string partition, Uri uri) =>
-        string.Join("; ", Applicable(partition,uri).Select(c => $"{c.Name}={c.Value}"));
-
-    public async Task SetCookiesAsync(string partition, Uri uri, IReadOnlyDictionary<string, string> values, bool? forceSecure = null, CancellationToken ct = default)
+    public string BuildCookieHeader(string partition, Uri uri)
     {
+        var map = GetCookies(partition, uri);
+        return map.Count == 0 ? string.Empty : string.Join("; ", map.Select(kv => $"{kv.Key}={kv.Value}"));
+    }
+
+    public Task SetCookiesAsync(string partition, Uri uri, IReadOnlyDictionary<string, string> values, bool? forceSecure = null, CancellationToken ct = default) => _edits.RunAsync(async () =>
+    {
+        ct.ThrowIfCancellationRequested();
         var isHttps = forceSecure ?? string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
         var host = uri.Host.ToLowerInvariant();
         List<StoredCookie> snapshot;
@@ -82,53 +111,62 @@ public sealed class SourceCookieStore
             {
                 if (string.IsNullOrWhiteSpace(name)) continue;
                 list.RemoveAll(c => string.Equals(c.Name, name, StringComparison.Ordinal) && DomainMatches(host, c.Domain));
-                list.Add(new StoredCookie(name.Trim(), val ?? string.Empty, host, "/", isHttps, false, null));
+                list.Add(new StoredCookie(name.Trim(), val ?? string.Empty, host, "/", isHttps, false, null,true));
             }
             snapshot = PruneExpired(list);
             _partitions[partition] = snapshot;
         }
 
-        await PersistPartitionAsync(partition, snapshot, ct).ConfigureAwait(false);
-    }
+        await PersistPartitionAsync(partition, snapshot, CancellationToken.None).ConfigureAwait(false);
+    });
 
-    public async Task CaptureSetCookieHeadersAsync(string partition, Uri uri, IEnumerable<string> setCookieHeaders, CancellationToken ct = default)
+    public Task CaptureSetCookieHeadersAsync(string partition, Uri uri, IEnumerable<string> setCookieHeaders, CancellationToken ct = default) => _edits.RunAsync(async () =>
     {
-        var parsed = new List<StoredCookie>();
+        ct.ThrowIfCancellationRequested();
+        var container = new CookieContainer();
         foreach (var header in setCookieHeaders)
         {
-            var attrs = header.Split(';').Skip(1).Select(attribute => attribute.Trim().Split('=',2)).ToArray();
-            var explicitDomain = attrs.Any(a => a[0].Equals("Domain",StringComparison.OrdinalIgnoreCase));
-            var sameSite = attrs.LastOrDefault(a => a[0].Equals("SameSite",StringComparison.OrdinalIgnoreCase))?.ElementAtOrDefault(1);
-            var container = new CookieContainer();
-            try { container.SetCookies(uri,header); } catch (CookieException) { continue; }
-            foreach (Cookie c in container.GetAllCookies())
-                parsed.Add(new(c.Name,c.Value,c.Domain.TrimStart('.').ToLowerInvariant(),c.Path,c.Secure,c.HttpOnly,
-                    c.Expires == DateTime.MinValue ? null : new DateTimeOffset(c.Expires.ToUniversalTime()).ToUnixTimeMilliseconds(),
-                    !explicitDomain,sameSite));
+            try { container.SetCookies(uri, header); } catch { /* ignore malformed upstream cookie */ }
         }
+
+        var parsed = container.GetCookies(uri);
         if (parsed.Count == 0) return;
 
         List<StoredCookie> snapshot;
         lock (_sync)
         {
             var list = _partitions.GetOrAdd(partition, _ => []);
-            foreach (var c in parsed)
+            foreach (Cookie c in parsed)
             {
-                list.RemoveAll(old => old.Name == c.Name && old.Domain == c.Domain && old.Path == c.Path);
-                list.Add(c);
+                var domain = string.IsNullOrEmpty(c.Domain) ? uri.Host.ToLowerInvariant() : c.Domain.TrimStart('.').ToLowerInvariant();
+                var path = string.IsNullOrEmpty(c.Path) ? "/" : c.Path;
+                long? exp = c.Expires != DateTime.MinValue ? new DateTimeOffset(c.Expires.ToUniversalTime()).ToUnixTimeMilliseconds() : null;
+
+                list.RemoveAll(existing =>
+                    string.Equals(existing.Name, c.Name, StringComparison.Ordinal) &&
+                    string.Equals(existing.Domain, domain, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(existing.Path, path, StringComparison.Ordinal));
+
+                if (!c.Expired)
+                {
+                    list.Add(new StoredCookie(c.Name, c.Value, domain, path, c.Secure, c.HttpOnly, exp));
+                }
             }
             snapshot = PruneExpired(list);
             _partitions[partition] = snapshot;
         }
 
-        await PersistPartitionAsync(partition, snapshot, ct).ConfigureAwait(false);
-    }
+        await PersistPartitionAsync(partition, snapshot, CancellationToken.None).ConfigureAwait(false);
+    });
 
-    public async Task ClearAsync(string partition, Uri? uri = null, CancellationToken ct = default)
+    public Task ClearAsync(string partition, Uri? uri = null, CancellationToken ct = default) => _edits.RunAsync(async () =>
     {
+        ct.ThrowIfCancellationRequested();
+        CancellationTokenSource? previous;
         List<StoredCookie>? snapshot = null;
         lock (_sync)
         {
+            _sessions.Remove(partition, out previous);
             if (uri is null)
             {
                 _partitions.TryRemove(partition, out _);
@@ -141,6 +179,8 @@ public sealed class SourceCookieStore
             }
         }
 
+        previous?.Cancel();
+        previous?.Dispose();
         var path = GetPartitionPath(partition);
         if (uri is null)
         {
@@ -148,33 +188,9 @@ public sealed class SourceCookieStore
         }
         else if (snapshot is not null)
         {
-            await PersistPartitionAsync(partition, snapshot, ct).ConfigureAwait(false);
+            await PersistPartitionAsync(partition, snapshot, CancellationToken.None).ConfigureAwait(false);
         }
-    }
-
-    public JsonObject ExportAll()
-    {
-        var obj = new JsonObject();
-        lock (_sync)
-        {
-            foreach (var (part, list) in _partitions)
-            {
-                var pruned = PruneExpired(list);
-                obj[part] = CookieBackup.Encode(pruned);
-            }
-        }
-        return obj;
-    }
-
-    public async Task ImportValidatedAsync(string partition, JsonNode cookieNodes, IReadOnlyList<string> allowedDomains, CancellationToken ct = default)
-    {
-        var accepted = CookieBackup.Decode(cookieNodes, allowedDomains);
-        lock (_sync)
-        {
-            _partitions[partition] = accepted;
-        }
-        await PersistPartitionAsync(partition, accepted, ct).ConfigureAwait(false);
-    }
+    });
 
     private static List<StoredCookie> PruneExpired(IEnumerable<StoredCookie> items)
     {

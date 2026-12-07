@@ -13,7 +13,6 @@ import { openSubscription } from './subscription-navigation.js';
 
 type Row = Record<string, unknown>;
 type LocalPage = { index: number; url: string; transform?: ImageTransform };
-type OfflineFile = { id: number; url: string; kind: string; name?: string; title?: string; format?: string };
 type OfflineContent = {
   source: string;
   workId: string;
@@ -30,7 +29,7 @@ type OfflineContent = {
   mediaUrl?: string;
   volumes?: Array<{ volume: number; url: string }>;
   paragraphs?: string[];
-  files: OfflineFile[];
+  files: Array<{ id: number; url: string; kind: string }>;
 };
 
 const key = () => crypto.randomUUID();
@@ -274,73 +273,6 @@ export function OfflinePage({ taskId }: { taskId: string }) {
   );
 }
 
-function offlineFileHref(id?: number) {
-  const url = new URL(window.location.href);
-  if (id === undefined) url.searchParams.delete('file');
-  else url.searchParams.set('file', String(id));
-  return url.pathname + url.search + url.hash;
-}
-
-function fileTitle(file: OfflineFile) {
-  return file.name || file.title || t(file.kind === 'script' ? '文本' : file.kind === 'subtitle' ? '字幕' : '文件') + ' ' + file.id;
-}
-
-function OfflineAttachment({ file }: { file: OfflineFile }) {
-  const [text, setText] = useState<string>();
-  const [failed, setFailed] = useState(false);
-  const [attempt, setAttempt] = useState(0);
-  const [sharing, setSharing] = useState(false);
-  const readable = file.kind === 'script' || file.kind === 'subtitle';
-  const title = fileTitle(file);
-
-  useEffect(() => {
-    if (!readable) return;
-    const controller = new AbortController();
-    const limit = 2 * 1024 * 1024;
-    setFailed(false);
-    setText(undefined);
-    async function read() {
-      const response = await fetch(file.url, { signal: controller.signal });
-      if (!response.ok || !response.body) throw new Error();
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder('utf-8', { fatal: true });
-      let bytes = 0;
-      let content = '';
-      try {
-        for (;;) {
-          const chunk = await reader.read();
-          if (chunk.done) break;
-          bytes += chunk.value.byteLength;
-          if (bytes > limit) { await reader.cancel(); throw new Error(); }
-          content += decoder.decode(chunk.value, { stream: true });
-        }
-        if (!controller.signal.aborted) setText(content + decoder.decode());
-      } finally { reader.releaseLock(); }
-    }
-    void read().catch(() => { if (!controller.signal.aborted) setFailed(true); });
-    return () => controller.abort();
-  }, [file.url, readable, attempt]);
-
-  const load = useCallback(async (signal: AbortSignal) => {
-    const response = await fetch(file.url, { signal });
-    if (!response.ok) throw new Error();
-    const blob = await response.blob();
-    return new File([blob], title, { type: blob.type });
-  }, [file.url, title]);
-
-  return <article>
-    <a className="secondary-link" href={offlineFileHref()}>{t('返回')}</a>
-    <h2>{title}</h2>
-    {readable && (failed ? <button className="chip" onClick={() => setAttempt(x => x + 1)}>{t('重试')}</button>
-      : text === undefined ? <p role="status">{t('正在读取本地文件…')}</p> : <p style={{whiteSpace:'pre-wrap'}}>{text}</p>)}
-    <div className="action-row">
-      <a href={file.url} download={title}>{t('保存')}</a>
-      <button type="button" className="chip" onClick={() => setSharing(true)}>{t('分享')}</button>
-    </div>
-    {sharing && <FileActionsDialog label={title} loadFile={load} shareLabel={t('分享')} close={() => setSharing(false)} />}
-  </article>;
-}
-
 function OfflineReader({content}: {content: OfflineContent}) {
   const initial = useRef(content).current;
   const version = useRef(initial.version);
@@ -371,11 +303,6 @@ function OfflineReader({content}: {content: OfflineContent}) {
     });
   },[initial]);
   const mediaProgress = useCallback(({position,duration}:ProgressState) => save({position,duration}),[save]);
-  const attachmentId = new URLSearchParams(window.location.search).get('file');
-  if (attachmentId !== null) {
-    const selected = content.files.find(file => String(file.id) === attachmentId && ['script','subtitle','attachment'].includes(file.kind));
-    return selected ? <OfflineAttachment key={selected.id} file={selected} /> : <a href={offlineFileHref()}>{t('返回')}</a>;
-  }
   const firstPage = Math.max(0,content.pages.findIndex(page => page.index === initial.pageProgress));
   return <>
           <Notice error={error} />
@@ -426,7 +353,6 @@ function OfflineReader({content}: {content: OfflineContent}) {
             .filter((file) => !content.blocks && ['script', 'subtitle', 'attachment'].includes(file.kind))
             .map((file) => (
               <p key={file.id}>
-                <a href={offlineFileHref(file.id)}>{fileTitle(file)}</a>{' · '}
                 <a href={file.url} download>
                   {file.kind === 'subtitle' ? t('保存字幕') : file.kind === 'attachment' ? t('保存附件') : t('保存台本')}
                 </a>

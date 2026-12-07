@@ -254,26 +254,11 @@ function SessionGate() {
 }
 
 function WebOnboarding({ initial, session, onComplete }: { initial: Record<string, unknown>; session: Session; onComplete: () => void }) {
-  const restored = window.history.state?.hpOnboarding;
-  const [step, setStep] = useState<'privacy' | 'interests'>(() => restored?.step === 'interests' ? 'interests' : 'privacy');
-  const completeOnReturn = useRef(false);
-  useEffect(() => {
-    const pop = () => {
-      if (completeOnReturn.current) {
-        completeOnReturn.current = false;
-        onComplete();
-        return;
-      }
-      setFailure(null);
-      setStep(window.history.state?.hpOnboarding?.step === 'interests' ? 'interests' : 'privacy');
-    };
-    window.addEventListener('popstate', pop);
-    return () => window.removeEventListener('popstate', pop);
-  }, [onComplete]);
+  const [step, setStep] = useState<'privacy' | 'interests'>('privacy');
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<{ message: string; categories: string[] } | null>(null);
-  const [blur, setBlur] = useState<boolean>(typeof restored?.blur === 'boolean' ? restored.blur : initial.coverBlur === true);
-  const [lock, setLock] = useState<boolean>(typeof restored?.lock === 'boolean' ? restored.lock : initial.appLockEnabled === true);
+  const [blur, setBlur] = useState(initial.coverBlur === true);
+  const [lock, setLock] = useState(initial.appLockEnabled === true);
   const [hasPin, setHasPin] = useState(Boolean(session.hasPin));
   const [pin, setPin] = useState('');
   const [pinError, setPinError] = useState('');
@@ -300,9 +285,6 @@ function WebOnboarding({ initial, session, onComplete }: { initial: Record<strin
       }
     }
     setPinError('');
-    if (window.history.state?.hpOnboarding?.step !== 'interests') {
-      window.history.pushState({...window.history.state, hpOnboarding: {step: 'interests', blur, lock}}, '');
-    }
     setStep('interests');
   };
 
@@ -316,12 +298,7 @@ function WebOnboarding({ initial, session, onComplete }: { initial: Record<strin
         homeCategories: nextCategories,
         onboardingCompleted: true,
       });
-      if (window.history.state?.hpOnboarding?.step === 'interests') {
-        completeOnReturn.current = true;
-        window.history.back();
-      } else {
-        onComplete();
-      }
+      onComplete();
     } catch (reason) {
       setFailure({ message: errorMessage(reason), categories: nextCategories });
     } finally {
@@ -396,7 +373,7 @@ function WebOnboarding({ initial, session, onComplete }: { initial: Record<strin
               })}
             </div>
             <div className="action-row">
-              <button className="chip" disabled={busy} onClick={() => window.history.back()}>
+              <button className="chip" disabled={busy} onClick={() => { setFailure(null); setStep('privacy'); }}>
                 {t('上一步')}
               </button>
               <button className="chip" disabled={busy} onClick={() => void finish([])}>

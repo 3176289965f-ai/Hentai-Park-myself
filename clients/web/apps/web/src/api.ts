@@ -104,8 +104,6 @@ export type ApiWork = {
   contentUpdatedAt?: string | null;
   category: string;
   tags?: WorkTag[];
-  tagSearchMaxTerms?: number;
-  tagSearchMaxLength?: number;
   cover?: string | null;
   coverAuthorization?: MediaTokenRequest;
   summary?: string | null;
@@ -239,8 +237,6 @@ export type ReaderPayload = ApiChapter & {
   subtitles?: Array<{ mediaAuthorization: MediaTokenRequest; label: string; language?: string }>;
 };
 export type DownloadTask = {
-  contentDomain?: string;
-  categoryIds?: string[];
   damaged?: boolean;
   coverAuthorization?: MediaTokenRequest;
   lastReadAt?: string | null;
@@ -643,7 +639,7 @@ export const api = {
       body: JSON.stringify({ ...body, requestKey: requestKey() }),
     }),
   suggestions: (keyword: string, source?: string, signal?: AbortSignal) =>
-    request<{ items: Array<{ keyword: string; label: string; subtitle?: string; appendable?: boolean }> }>(
+    request<{ items: Array<{ keyword: string; label: string; subtitle?: string }> }>(
       source
         ? '/api/v1/sources/' + enc(source) + '/suggestions' + query({ keyword })
         : '/api/v1/suggestions' + query({ keyword }),
@@ -912,11 +908,6 @@ export const api = {
       body: JSON.stringify({ eventIds, requestKey: requestKey() }),
     }),
   settings: () => sharedGet<{ settings: Record<string, unknown>; version: number }>('/api/v1/settings'),
-  editSearchHistory: (scope: string[], operation: 'remember' | 'remove' | 'clear', term?: string) =>
-    request<{changed: boolean}>('/api/v1/settings/search-history', {
-      method: 'POST',
-      body: JSON.stringify({scope, operation, term, requestKey: requestKey()}),
-    }),
   updateSettings: (settings: Record<string, unknown>, version?: number) =>
     request<{ settings: Record<string, unknown>; version: number }>('/api/v1/settings', {
       method: 'PATCH',
@@ -936,7 +927,6 @@ export const api = {
       partitions: Record<string, { incoming: number; added: number; replaced: number; retained: number; conflicts: number }>;
       totals: { incoming: number; added: number; replaced: number; retained: number; conflicts: number };
       restoredSourcesDisabled: boolean;
-      skipped?: string[];
       preview: true;
       canImport: true;
     }>('/api/v1/backup/import/preview', { method: 'POST', body: JSON.stringify({ backup }) }),
@@ -946,7 +936,6 @@ export const api = {
       partitions: Record<string, { incoming: number; added: number; replaced: number; retained: number; conflicts: number }>;
       totals: { incoming: number; added: number; replaced: number; retained: number; conflicts: number };
       restoredSourcesDisabled: boolean;
-      skipped?: string[];
       preview: true;
       canImport: true;
     }>('/api/v1/backup/import/preview', { method: 'POST', body: JSON.stringify({ parkbakBase64 }) });

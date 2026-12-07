@@ -155,69 +155,6 @@ public sealed class AppSettings
         }
     }
 
-    private static string SearchScopeKey(string? category) =>
-        JsonSerializer.Serialize(category is null ? new[] { "all" } : new[] { "domain", category });
-
-    private static List<string> ReadSearchTerms(JsonNode? node)
-    {
-        if (node is null) return [];
-        if (node is not JsonArray items) throw new InvalidDataException("search history");
-        var terms = new List<string>();
-        foreach (var item in items)
-        {
-            if (item is not JsonValue value || !value.TryGetValue<string>(out var word))
-                throw new InvalidDataException("search history");
-            word = word.Trim();
-            if (word.Length > 0 && !terms.Contains(word, StringComparer.Ordinal)) terms.Add(word);
-        }
-        return terms;
-    }
-
-    private JsonObject SearchBuckets()
-    {
-        if (_values["searchHistories"] is { } stored && stored is not JsonObject)
-            throw new InvalidDataException("search histories");
-        var buckets = _values["searchHistories"]?.DeepClone() as JsonObject ?? [];
-        if (_values["searchHistory"] is not null)
-        {
-            var global = SearchScopeKey(null);
-            var terms = ReadSearchTerms(buckets[global]).Concat(ReadSearchTerms(_values["searchHistory"]))
-                .Distinct(StringComparer.Ordinal).Take(30);
-            buckets[global] = new JsonArray(terms.Select(term => JsonValue.Create(term)).ToArray());
-        }
-        return buckets;
-    }
-
-    public IReadOnlyList<string> SearchTerms(string? category)
-    {
-        lock (_lock) return ReadSearchTerms(SearchBuckets()[SearchScopeKey(category)]).Take(30).ToList();
-    }
-
-    public enum SearchHistoryChange { Remember, Remove, Clear }
-
-    public Task ChangeSearchHistoryAsync(string? category, SearchHistoryChange change, string term = "")
-    {
-        lock (_lock)
-        {
-            term = term.Trim();
-            if (change == SearchHistoryChange.Remember && (Incognito || term.Length == 0)) return Task.CompletedTask;
-            var buckets = SearchBuckets();
-            var key = SearchScopeKey(category);
-            var entries = ReadSearchTerms(buckets[key]);
-            if (change == SearchHistoryChange.Clear) entries.Clear();
-            else
-            {
-                entries.RemoveAll(value => string.Equals(value, term, StringComparison.Ordinal));
-                if (change == SearchHistoryChange.Remember) entries.Insert(0,term);
-            }
-            if (entries.Count == 0) buckets.Remove(key);
-            else buckets[key] = new JsonArray(entries.Take(30).Select(value => JsonValue.Create(value)).ToArray());
-            SetNode("searchHistories", buckets);
-            if (_values["searchHistory"] is not null) SetNode("searchHistory", new JsonArray());
-            return FlushAsync();
-        }
-    }
-
     public JsonObject? RememberedFilters(string scope)
     {
         lock (_lock)
@@ -410,8 +347,8 @@ public sealed class AppSettings
 
     public int NovelFontSize
     {
-        get => Math.Clamp(GetInt32("novelFontSize", 18), 12, 42);
-        set => Set("novelFontSize", Math.Clamp(value, 12, 42));
+        get => Math.Clamp(GetInt32("novelFontSize", 18), 12, 36);
+        set => Set("novelFontSize", Math.Clamp(value, 12, 36));
     }
 
     public string NovelFont
@@ -419,16 +356,6 @@ public sealed class AppSettings
         get => GetString("novelFont", "serif");
         set => Set("novelFont", value);
     }
-
-    public double NovelLineHeight { get => Math.Clamp(GetDouble("novelLineHeight", 1.75), 1.2, 2.8); set => Set("novelLineHeight", Math.Clamp(value, 1.2, 2.8)); }
-    public double NovelLetterSpacing { get => Math.Clamp(GetDouble("novelLetterSpacing", 0), 0, 4); set => Set("novelLetterSpacing", Math.Clamp(value, 0, 4)); }
-    public double NovelMargin { get => Math.Clamp(GetDouble("novelMargin", 32), 8, 48); set => Set("novelMargin", Math.Clamp(value, 8, 48)); }
-    public double NovelParagraphGap { get => Math.Clamp(GetDouble("novelParagraphGap", 14), 0, 36); set => Set("novelParagraphGap", Math.Clamp(value, 0, 36)); }
-    public bool NovelBold { get => GetBool("novelBold", false); set => Set("novelBold", value); }
-    public bool NovelJustify { get => GetBool("novelJustify", false); set => Set("novelJustify", value); }
-    public bool NovelIndent { get => GetBool("novelIndent", true); set => Set("novelIndent", value); }
-
-    public bool NovelKeepScreenOn { get => GetBool("novelKeepScreenOn", false); set => Set("novelKeepScreenOn", value); }
 
     public string NovelTheme
     {
@@ -440,12 +367,6 @@ public sealed class AppSettings
     {
         get => GetBool("novelTwoColumn", true);
         set => Set("novelTwoColumn", value);
-    }
-
-    public bool RedactDiagnosticLog
-    {
-        get => GetString("logMode", "full") == "redacted";
-        set => Set("logMode", value ? "redacted" : "full");
     }
 
     public string Proxy
@@ -560,13 +481,13 @@ public sealed class AppSettings
 
     public int AutoBackupHours
     {
-        get => Math.Clamp(GetInt32("autoBackupHours", 24), 0, 720);
+        get => Math.Clamp(GetInt32("autoBackupHours", 0), 0, 720);
         set => Set("autoBackupHours", Math.Clamp(value, 0, 720));
     }
 
     public int AutoBackupKeep
     {
-        get => Math.Clamp(GetInt32("autoBackupKeep", 3), 1, 50);
+        get => Math.Clamp(GetInt32("autoBackupKeep", 5), 1, 50);
         set => Set("autoBackupKeep", Math.Clamp(value, 1, 50));
     }
 
