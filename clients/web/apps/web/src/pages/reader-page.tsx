@@ -868,7 +868,9 @@ export function ReaderContent({
   if (pages.length) {
     return (
       <ImageReaderLayout
+        key={JSON.stringify([reader.source,reader.workId])} source={reader.source} workId={reader.workId}
         count={pages.length}
+        pageTransform={index => pages[index]?.transform}
         title={reader.workTitle + ' · ' + reader.title}
         initialPage={initialPage}
         onPageChange={onPageChange}
@@ -921,12 +923,14 @@ export function ReaderPage({
   navigate,
   embedded = false,
   active = true,
+  requestedPage = 0,
 }: {
   mode: 'read' | 'watch';
   parts: string[];
   navigate: (to: string) => void;
   embedded?: boolean;
   active?: boolean;
+  requestedPage?: number;
 }) {
   const source = decodeURIComponent(parts[0] ?? '');
   const workId = decodeURIComponent(parts[1] ?? '');
@@ -957,18 +961,12 @@ export function ReaderPage({
 
   const shared = useSharedState();
   const progressKey = chapterIdentityKey({ source, workId, chapterId });
-  const initialPage =
-    localPage?.key === progressKey
-      ? localPage.page
-      : Math.max(
-          0,
-          Math.min(
-            (state.data?.pages?.length ?? 1) - 1,
-            Number(new URLSearchParams(window.location.search).get('page')) > 0
-              ? Math.floor(Number(new URLSearchParams(window.location.search).get('page'))) - 1
-              : state.data?.pageProgress ?? 0,
-          ),
-        );
+  const pageCount = state.data?.pages?.length ?? 0;
+  const previewIndex = Number.isSafeInteger(requestedPage) && requestedPage > 0 && pageCount
+    ? Math.min(requestedPage, pageCount) - 1
+    : undefined;
+  const initialPage = localPage?.key === progressKey ? localPage.page
+    : previewIndex ?? Math.max(0, Math.min(pageCount - 1, state.data?.pageProgress ?? 0));
 
   const queue = useRef(Promise.resolve());
   const progressVersions = useRef(new Map<string, number>());
@@ -1035,6 +1033,15 @@ export function ReaderPage({
     },
     [persist, progressKey, flushPage],
   );
+
+  const openedPreview = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!active || previewIndex === undefined) return;
+    const target = JSON.stringify([progressKey, previewIndex]);
+    if (openedPreview.current === target) return;
+    openedPreview.current = target;
+    savePage(previewIndex);
+  }, [active, previewIndex, progressKey, savePage]);
 
   useEffect(() => {
     const hidden = () => {
@@ -1140,6 +1147,13 @@ export function ReaderPage({
     }
   }, [reader?.webPlayer?.playerId, shared.incognito, reader?.category, progressKey, recordVisit, active]);
 
+  useEffect(() => {
+    if (!active || shared.incognito !== false || reader?.mediaKind !== 'novel' || visited.current === progressKey) return;
+    if (reader.source !== source || reader.workId !== workId || reader.chapterId !== chapterId) return;
+    visited.current = progressKey;
+    persistText(reader.textOffset ?? 0);
+  }, [active, shared.incognito, reader, progressKey, source, workId, chapterId, persistText]);
+
   const workHref = '/work/' + [source, workId].map(encodeURIComponent).join('/');
   const offlineTask = reader?.offlineTaskId ?? reader?.partialOfflineTaskId;
 
@@ -1206,7 +1220,7 @@ export function ReaderPage({
           {reader?.webPlayer ? (
             <ControlledWebPlayer key={reader.webPlayer.playerId} player={reader.webPlayer} onRetry={() => setAttempt((value) => value + 1)} />
           ) : reader?.mediaKind === 'novel' ? (
-            <NovelReader reader={reader} initialOffset={reader.textOffset ?? 0} onOffsetChange={persistText} />
+            <NovelReader key={progressKey} reader={reader} initialOffset={reader.textOffset ?? 0} onOffsetChange={persistText} />
           ) : reader?.blocks ? (
             <ArticleContent
               reader={reader}

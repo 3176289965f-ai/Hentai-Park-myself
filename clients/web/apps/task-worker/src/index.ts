@@ -1,3 +1,4 @@
+import { diagnosticCode } from '@hentai-park/source-contract';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, createDecipheriv, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
@@ -417,7 +418,7 @@ export interface SourceHostInvoker {
     }): Promise<Response>;
     mediaContext?(row:unknown):string|undefined;
     subscriptionContext?():Promise<string>;
-    downloadPlan?(workId:string,nodeId:string,options:{signal?:AbortSignal;variant?:string}):Promise<{entries:Array<{url?:string;identity?:string;blockIndex?:number;previewOnly?:boolean;kind:string;data?:Uint8Array;format?:string;hls?:{manifest:string;keys:Record<string,string>};transform?:unknown;mediaContext?:string;attachment?:DownloadEntry['attachment']}>;release?:()=>Promise<void>}>;
+    downloadPlan?(workId:string,nodeId:string,options:{signal?:AbortSignal;variant?:string;lineKey?:string}):Promise<{entries:Array<{url?:string;identity?:string;blockIndex?:number;previewOnly?:boolean;kind:string;data?:Uint8Array;format?:string;hls?:{manifest:string;keys:Record<string,string>};transform?:unknown;mediaContext?:string;attachment?:DownloadEntry['attachment']}>;release?:()=>Promise<void>}>;
 }
 export type SourceHostResolver = (source: string) => SourceHostInvoker | undefined;
 export class SourceHostDownloadAdapter implements DownloadTaskAdapter {
@@ -464,9 +465,10 @@ export class SourceHostDownloadAdapter implements DownloadTaskAdapter {
             const work=this.options.db.prepare('SELECT media_kind,metadata_json FROM works WHERE source=? AND work_id=?').get(source,workId);
             const node=this.options.db.prepare('SELECT node_type,node_metadata_json FROM chapters WHERE source=? AND work_id=? AND chapter_id=?').get(source,workId,chapterId);
             const kind=String(work?.media_kind??host.manifest.type);
+            const lineKey = typeof task.line_key === 'string' ? task.line_key : undefined;
             if(recording){entries=[];}
-            else if(kind==='article'||kind==='mixed'||work&&JSON.parse(String(work.metadata_json??'{}')).presentation==='post'||node&&(typeof JSON.parse(String(node.node_metadata_json??'{}')).postMediaId==='string'||JSON.parse(String(node.node_metadata_json??'{}')).postText===true)){
-                if(!host.downloadPlan)throw permanent('UNSUPPORTED');const plan=await host.downloadPlan(workId,chapterId,{...options,variant});let released=false;releasePlan=async()=>{if(released)return;released=true;await plan.release?.();};if(!Array.isArray(plan.entries)||!plan.entries.length||plan.entries.length>20000)throw permanent('SOURCE_PROTOCOL_ERROR');entries=[];for(const entry of plan.entries){if(entry.format==='hls'){const group=await hlsEntries(host,runtimeText(entry.url,'url',16384),context,undefined,entry.mediaContext,entry.hls,false,entries.length);entries.push(...group.map(file=>({...file,...(file.kind==='manifest'?{blockIndex:entry.blockIndex,previewOnly:entry.previewOnly}:{} )}))); }else{if(!['image','video','audio','data','script','subtitle'].includes(entry.kind)||!entry.url&&!entry.attachment&&!entry.data)throw permanent('SOURCE_PROTOCOL_ERROR');entries.push({...entry,kind:entry.kind==='data'?['txt','text'].includes(entry.format??'')?'script':'attachment':entry.kind,url:entry.url??''});}if(entries.length>20000)throw permanent('HLS_LIMIT');}
+            else if(lineKey || kind==='article'||kind==='mixed'||work&&JSON.parse(String(work.metadata_json??'{}')).presentation==='post'||node&&(typeof JSON.parse(String(node.node_metadata_json??'{}')).postMediaId==='string'||JSON.parse(String(node.node_metadata_json??'{}')).postText===true)){
+                if(!host.downloadPlan)throw permanent('UNSUPPORTED');const plan=await host.downloadPlan(workId,chapterId,{...options,variant,lineKey});let released=false;releasePlan=async()=>{if(released)return;released=true;await plan.release?.();};if(!Array.isArray(plan.entries)||!plan.entries.length||plan.entries.length>20000)throw permanent('SOURCE_PROTOCOL_ERROR');entries=[];for(const entry of plan.entries){if(entry.format==='hls'){const group=await hlsEntries(host,runtimeText(entry.url,'url',16384),context,undefined,entry.mediaContext,entry.hls,false,entries.length);entries.push(...group.map(file=>({...file,...(file.kind==='manifest'?{blockIndex:entry.blockIndex,previewOnly:entry.previewOnly}:{} )}))); }else{if(!['image','video','audio','data','script','subtitle'].includes(entry.kind)||!entry.url&&!entry.attachment&&!entry.data)throw permanent('SOURCE_PROTOCOL_ERROR');entries.push({...entry,kind:entry.kind==='data'?['txt','text'].includes(entry.format??'')?'script':'attachment':entry.kind,url:entry.url??''});}if(entries.length>20000)throw permanent('HLS_LIMIT');}
             }
             else if(kind==='novel'){
                 const body=await host.invoke('textChapter',params,options) as Record<string,unknown>;
@@ -1028,11 +1030,7 @@ async function hlsEntries(host: SourceHostInvoker, url: string, context: Downloa
     return entries;
 }
 function errorCode(error: unknown, fallback: string) {
-    return error && typeof error === 'object' && 'code' in error && typeof (error as {
-        code?: unknown;
-    }).code === 'string' ? String((error as {
-        code: string;
-    }).code) : fallback;
+    return diagnosticCode(error && typeof error === 'object' && 'code' in error ? error.code : undefined, fallback);
 }
 function retryable(code: string) { return Object.assign(new Error(code), { retryable: true, code }); }
 function permanent(code: string) { return Object.assign(new Error(code), { retryable: false, code }); }

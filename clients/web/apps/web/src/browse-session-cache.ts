@@ -79,6 +79,7 @@ export class BrowseSession {
   written = 0;
   scrollLeft = 0;
   private listeners = new Set<() => void>();
+  private visibleShelves = 0;
   private request?: AbortController;
   private generation = 0;
   private failedMore = false;
@@ -97,7 +98,17 @@ export class BrowseSession {
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); } };
   getSnapshot = () => this.snapshot;
   private update(next: Snapshot) { this.snapshot = next; for (const listener of this.listeners) listener(); }
-  pause() { this.generation++; this.request?.abort(); this.request = undefined; this.update({...this.snapshot,loading:false}); }
+  retainVisibleShelf() {
+    this.visibleShelves++;
+    return () => { this.visibleShelves--; };
+  }
+  pauseIfHidden() {
+    if (this.visibleShelves || !this.request) return;
+    this.generation++;
+    this.request.abort();
+    this.request = undefined;
+    this.update({...this.snapshot,loading:false});
+  }
   reset(notify = true) { this.generation++; this.request?.abort(); this.request = undefined; this.cursors.clear(); this.written = 0; this.scrollLeft = 0; if (notify) this.update({pages:[],loading:false}); else this.snapshot = {pages:[],loading:false}; }
   async load(more = false) {
     await this.hydration;
@@ -165,7 +176,7 @@ export async function clearBrowserBrowseCache() {
 
 // These are the application settings used by the API's isWorkBlocked projection.
 // Source network/plugin settings emit account.updated with payload.source instead.
-const contentSettings = new Set(['blockedWords','blockedWorks','blockedAuthors','hidePreviews']);
+const contentSettings = new Set(['blockedWords','blockedWorks','blockedAuthors','hidePreviews','blockedTagAliases','blockPresets','blockedAuthorWorks']);
 export function handleBrowseSessionEvent(event: DomainEvent) {
   if (event.eventType === 'sync.required') { clearBrowseSessions(); return; }
   if (event.eventType !== 'plugin.installed' && event.eventType !== 'account.updated') return;

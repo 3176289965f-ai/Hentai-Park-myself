@@ -128,7 +128,7 @@ class MainActivity : FlutterFragmentActivity() {
                         val text = args?.get("text") as? String
                         if (id.isNullOrBlank() || text.isNullOrBlank()) result.success(false)
                         else VoicePlaybackService.start(applicationContext, id, text,
-                            args["play"] as? String ?: text, args["pause"] as? String ?: text, result) { action ->
+                            args["play"] as? String ?: text, args["pause"] as? String ?: text, result::success) { action ->
                             channel?.invokeMethod("voiceControl", mapOf("id" to id, "action" to action))
                         }
                     }

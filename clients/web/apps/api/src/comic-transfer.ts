@@ -9,6 +9,7 @@ export interface ComicInfoMetadata {
   summary?: string;
   writer?: string;
   genre?: string;
+  tags?: string;
   web?: string;
   manga?: boolean;
   pageCount?: number;
@@ -82,6 +83,7 @@ export function parseComicInfoXml(xmlBytes: Buffer): ComicInfoMetadata {
     summary: pick('Summary'),
     writer: pick('Writer'),
     genre: pick('Genre'),
+    tags: pick('Tags'),
     web: pick('Web'),
   };
 }

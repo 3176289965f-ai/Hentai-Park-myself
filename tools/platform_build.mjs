@@ -37,7 +37,8 @@ if (command === 'metadata') {
     if (diff.status !== 0) throw Error('无法确定变动范围');
     const paths = diff.stdout.trim().split(/\r?\n/);
     const shared = paths.some(p => /^(lib\/|assets\/(?!sources\/)|LICENSE$|docs\/licenses\/|pubspec\.|tools\/(?:platform_build|ios_)|\.github\/workflows\/)/.test(p));
-    if (!shared) selected = platforms.filter(p => paths.some(f => f.startsWith(`${p.platform}/`)));
+    if (!shared) selected = platforms.filter(p => paths.some(f => f.startsWith(`${p.platform}/`) ||
+      (p.platform === 'android' && /^(clients\/android\/|native\/|Cargo\.|tools\/(?:build_android_core\.py|park-bindgen\/)|assets\/sources\/|clients\/web\/(?:pnpm-|scripts\/build-polyfills|packages\/domain-model\/))/.test(f))));
   }
   output('build', selected.length > 0 ? 'true' : 'false');
   output('matrix', JSON.stringify({ include: selected }));
@@ -51,7 +52,7 @@ if (command === 'metadata') {
     if (process.env.ANDROID_SIGNED === 'true') {
       const { copyFileSync } = await import('node:fs');
       for (const abi of ['arm64-v8a', 'armeabi-v7a', 'x86_64']) {
-        copyFileSync(`build/app/outputs/flutter-apk/app-${abi}-release.apk`, join(out, `HentaiPark-${name}-${number}-android-${abi}.apk`));
+        copyFileSync(`clients/android/app/build/outputs/apk/release/app-${abi}-release.apk`, join(out, `HentaiPark-${name}-${number}-android-${abi}.apk`));
       }
     } else console.log('Android 未配置发布密钥：仅完成无签名编译，不提供安装包。');
   } else if (platform === 'ios') {

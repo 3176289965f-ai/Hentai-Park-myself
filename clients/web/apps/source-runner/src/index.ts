@@ -318,6 +318,8 @@ async function load() {
               status: error?.status,
               retryable: error?.retryable,
               diagnostics: error?.diagnostics,
+              confirmationUrl: p.pathName === 'resolveGameResource' && error?.code === 'CONFIRM_REQUIRED'
+                && typeof error.url === 'string' && error.url.length <= 8192 ? error.url : undefined,
               details: error?.details,
             },
           })

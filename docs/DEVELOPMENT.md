@@ -300,6 +300,12 @@ GitHub Release 正文就是应用内“发现软件新版本”对话框里的�
 ## 跨平台构建与发布
 
 
+### Android Compose 正式候选
+
+Android 手机和平板共用 `clients/android`。在 `clients/web` 按 `pnpm-lock.yaml` 安装依赖后，使用 Gradle 9.3.1 执行 `gradle -p clients/android :app:assembleRelease`。Rust 需要三个 Android target 和项目指定的 NDK。源插件、八语言资源和运行时由同一工作树打包。后续 Android 产品修改进入 Compose；历史 Flutter 正式包可通过原版本标签和 Release 获取。
+
+Android 发布工作流提供两个独立操作。从候选提交执行 `build`，保留运行号、三个 ABI 的 APK 和 SHA-256。对这些文件完成签名、覆盖安装和首装验收后，在指向同一提交的版本标签上执行 `publish`，填写原运行号及三个已验摘要。工作流核对源码、包名、版本码、ABI 和正式证书后将原文件附到 Release。缺少签名配置时正式构建报错；本地仍可构建无签名包进行静态核查。Windows 候选构建和 Web 镜像分发使用各自工作流。
+
 ### GitHub Actions
 
 

@@ -41,6 +41,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
   const [saveMessage, setSaveMessage] = useState('');
   const [backupMessage, setBackupMessage] = useState('');
   const [pinDraft, setPinDraft] = useState('');
+  const [currentPin, setCurrentPin] = useState('');
   const [hasPin, setHasPin] = useState(false);
   const [busy, setBusy] = useState(false);
   const [external, setExternal] = useState(false);
@@ -235,9 +236,11 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
     }
     setBusy(true);
     try {
-      const res = await api.session.setAppLockPin(pinDraft.trim());
-      setHasPin(res.hasPin);
+      const res = await api.session.setAppLockPin(pinDraft.trim(), hasPin ? currentPin : undefined);
+      setHasPin(res.configured);
+      setCurrentPin('');
       setPinDraft('');
+      setSaveMessage('');
       showToast(t('应用锁 PIN 已更新'), 'success');
     } catch (err) {
       setSaveMessage(errorMessage(err));
@@ -482,7 +485,10 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
           />
           <details className="advanced-options">
             <summary>{t('首页内容与顺序')}</summary>
-            <CollectionPreferences kind="home" settings={settings} onChange={(patch) => setSettings({ ...settings, ...patch })} />
+            <CollectionPreferences kind="home" settings={settings} disabled={busy || external} onChange={(patch) => {
+              const [key, value] = Object.entries(patch)[0]!;
+              void immediateSetting(key, value);
+            }} />
             <SourceOrderPreferences settings={settings} onChange={(patch) => setSettings({ ...settings, ...patch })} />
           </details>
           {saveButton}
@@ -497,6 +503,19 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
             <summary>{t('漫画阅读')}</summary>
             <div className="preference-group-fields">
               <PreferenceFields keys={comicKeys} settings={settings} onChange={(patch) => setSettings({ ...settings, ...patch })} />
+              <button
+                type="button"
+                className="chip"
+                onClick={() => setSettings(current => ({
+                  ...current,
+                  readerDim: 0,
+                  readerWarm: 0,
+                  readerGrayscale: false,
+                  readerInvert: false,
+                }))}
+              >
+                {t('重置滤镜')}
+              </button>
             </div>
           </details>
           <details className="preference-settings-group">
@@ -597,7 +616,9 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
               keys={['autoTranslateContent', 'tagDownloadReminders']}
               settings={settings}
               onChange={(patch) =>
-                setSettings({ ...settings, ...patch, ...(patch.autoTranslateContent === true ? { contentTranslationEnabled: true } : {}) })
+                setSettings({ ...settings, ...patch,
+                  ...(patch.autoTranslateContent === true ? { contentTranslationEnabled: true } : {}),
+                  ...(patch.tagDownloadReminders === true ? { tagDownloadIgnoredSources: [] } : {}) })
               }
             />
             <CollectionPreferences kind="languages" settings={settings} onChange={(patch) => setSettings({ ...settings, ...patch })} />
@@ -638,12 +659,21 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
         <section className="settings-panel">
           {field('coverBlur', '模糊封面', settings.coverBlur === true)}
           {field('appLockEnabled', '启用应用锁', settings.appLockEnabled === true)}
-          <PreferenceFields
-            keys={['appLockAfter']}
-            settings={settings}
-            onChange={(patch) => setSettings({ ...settings, ...patch })}
-          />
+          {settings.appLockEnabled === true && (
+            <PreferenceFields
+              keys={['appLockAfter']}
+              settings={settings}
+              onChange={(patch) => setSettings({ ...settings, ...patch })}
+            />
+          )}
           <div className="form-row" style={{ marginBlock: 12 }}>
+            {hasPin && (
+              <label>
+                {t('输入应用锁 PIN')}
+                <input type="password" autoComplete="current-password" value={currentPin}
+                  onChange={(event) => setCurrentPin(event.target.value)} />
+              </label>
+            )}
             <label style={{ flex: 1 }}>
               {hasPin ? t('更新应用锁 PIN') : t('设置应用锁 PIN（推荐）')}
               <input
@@ -659,18 +689,20 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
             <button
               type="button"
               className="chip"
-              disabled={busy || pinDraft.trim().length < 4}
+              disabled={busy || pinDraft.trim().length < 4 || (hasPin && !currentPin)}
               onClick={() => void saveAppLockPin()}
             >
               {t('保存 PIN')}
             </button>
-            {(hasPin || state.data?.[0].mode === 'server') ? (
+            {settings.appLockEnabled === true && (hasPin || state.data?.[0].hasInstanceCredential) ? (
               <button
                 type="button"
                 className="chip"
                 disabled={busy}
                 onClick={() =>
-                  void api.session.lock().then(() => window.dispatchEvent(new Event('hp:app-locked'))).catch(() => {})
+                  void api.session.lock().then((session) => {
+                    if (session.locked) window.dispatchEvent(new Event('hp:app-locked'));
+                  }).catch((error) => setSaveMessage(errorMessage(error)))
                 }
               >
                 {t('立即锁定')}
@@ -755,7 +787,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
     case 'backup':
       content = (
         <section className="settings-panel" id="backup" tabIndex={-1}>
-          <MaintenanceStatus />
+          <MaintenanceStatus manageBackups />
           <PreferenceFields
             keys={['autoBackupHours', 'autoBackupKeep']}
             settings={settings}

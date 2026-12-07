@@ -500,6 +500,13 @@ html input[type=checkbox],html input[type=radio] { accent-color:var(--control-ac
 .download-grid { display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:12px; }
 .download-grid li { display:flex; flex-wrap:wrap; align-content:start; }
 .album-media-grid figure { min-width:0;margin:0; }
+.album-thumbnail { position: relative; display: grid; aspect-ratio: 1; }
+.album-thumbnail > * { grid-area: 1 / 1; }
+.app-shell .album-thumbnail > .work-preview-button { aspect-ratio: 1; }
+.album-thumbnail > :not(.work-preview-button) { position: relative; pointer-events: none; }
+.album-thumbnail .authorized-image { border-radius: 10px; overflow: hidden; }
+.album-thumbnail .authorized-image img { width: 100%; height: 100%; object-fit: contain; }
+.album-thumbnail .authorized-image button { pointer-events: auto; }
 
 .comic-reader .comic-pages figure[data-half] { direction:ltr; }
 
@@ -539,7 +546,7 @@ html input[type=checkbox],html input[type=radio] { accent-color:var(--control-ac
  .novel-mobile-status > :last-child { flex-shrink:0; }
 }
 
-.novel-autoscroll-stop { position:fixed; inset-inline-end:24px; bottom:24px; z-index:8; }
+.novel-autoscroll-stop { position:fixed; inset-inline-end:24px; bottom:calc(76px + env(safe-area-inset-bottom)); z-index:34; }
 
 @media(max-width:839px){
  .mobile-reading-shell .image-reader-viewport:not([data-layout="scroll"]) { max-height:100dvh; min-height:100dvh; display:grid; align-items:center; }

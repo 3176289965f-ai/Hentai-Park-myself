@@ -444,10 +444,33 @@ export function ReverseSearch({ navigate }: { navigate: (to: string) => void }) 
   );
 }
 
-const searchCacheStore = new Map<
-  string,
-  { items: ApiWork[]; sources: Array<{ source: string; status: string; code?: string }>; nextCursor?: string | null }
->();
+type SearchBatch = {
+  items: ApiWork[];
+  sources: Array<{ source: string; status: string; code?: string }>;
+  nextCursor?: string | null;
+};
+type SearchVisit = SearchBatch & { groups?: Map<string, SearchBatch> };
+const searchVisits = new Map<string, SearchVisit>();
+window.addEventListener('hp:session-rotated', () => searchVisits.clear());
+window.addEventListener('hp:unauthorized', () => searchVisits.clear());
+
+function visitKey(filters: string) {
+  const token = history.state?.hpSearchVisit;
+  return token ? JSON.stringify([token, location.href, filters]) : undefined;
+}
+
+function ensureVisitKey(filters: string) {
+  if (!history.state?.hpSearchVisit) {
+    const token = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+    history.replaceState({ ...history.state, hpSearchVisit: token }, '');
+  }
+  return visitKey(filters)!;
+}
+
+function saveVisit(key: string, visit: SearchVisit) {
+  searchVisits.set(key, visit);
+  if (searchVisits.size > 32) searchVisits.delete(searchVisits.keys().next().value!);
+}
 
 export function SearchPage({
   selection,
@@ -485,17 +508,11 @@ export function SearchPage({
   const to = applied.get('to') ?? '';
   const manifest = sourceCatalog.data?.find(item => item.source === initialSource)?.manifest;
   const sourceLabel = (id: string) => sourceNames[id] ?? id;
-  const searchKey = JSON.stringify([
-    selection,
-    initialKeywords,
-    initialQuery,
-    initialScope,
-    initialSource,
-    initialCursor,
-    initialLimit,
-    initialFilters,
-  ]);
-  const previous = searchCacheStore.get(searchKey);
+  const previous = searchVisits.get(visitKey(initialFilters) ?? '');
+  const groupBatches = useRef(new Map<string, SearchBatch>());
+  const grouped = !initialSource && !initialCursor && initialView === 'grouped';
+  const awaitingCatalog = grouped && ((sourceCatalog.loading && !sourceCatalog.data) || (!prefs.ready && !prefs.error));
+  const excluded = Array.isArray(prefs.settings.aggregateExcluded) ? prefs.settings.aggregateExcluded : [];
   const [execution, setExecution] = useState(0);
   const [nextCursor, setNextCursor] = useState<string | null | undefined>(previous?.nextCursor);
   const [view, setView] = useState(initialView);
@@ -521,9 +538,12 @@ export function SearchPage({
     setNextCursor(previous?.nextCursor);
     setError(undefined);
     setStreamingProgress(undefined);
-    if (!previous) {
-      setResults([]);
-      setSourceResults([]);
+    setResults(previous?.items ?? []);
+    setSourceResults(previous?.sources ?? []);
+    groupBatches.current = previous?.groups ?? new Map();
+    if (previous) {
+      setLoading(false);
+      return;
     }
     let filters: WorkTag['filters'];
     try {
@@ -560,6 +580,11 @@ export function SearchPage({
       return;
     }
 
+    if (awaitingCatalog) {
+      setLoading(true);
+      return;
+    }
+    const searchKey = ensureVisitKey(initialFilters);
     const controller = new AbortController();
     abortRef.current = controller;
     const current = ++generation.current;
@@ -567,12 +592,15 @@ export function SearchPage({
 
     /* Concurrent per-source streaming fan-out when aggregating across multiple sites in grouped mode! */
     const eligibleMultiSources =
-      !initialSource && !initialCursor && view === 'grouped' && sourceCatalog.data?.length
+      grouped && prefs.ready && sourceCatalog.data?.length
         ? sourceCatalog.data
             .filter((item) => {
-              if (!item.enabled || item.installed === false) return false;
+              if (!item.enabled || item.installed === false || excluded.includes(item.source)) return false;
               const caps = (item.manifest?.capabilities ?? {}) as Record<string, unknown>;
-              if (initialScope === 'metadata' ? caps.metadataSearch !== true : caps.search !== true || item.manifest?.metadataOnly) {
+              if (item.manifest?.rankingOnly) return false;
+              if (initialScope === 'metadata'
+                ? !item.manifest?.metadataOnly || !(caps.search || caps.metadataSearch)
+                : caps.search !== true || item.manifest?.metadataOnly) {
                 return false;
               }
               if (parsedSelection.sources?.length && !parsedSelection.sources.includes(item.source)) return false;
@@ -582,7 +610,7 @@ export function SearchPage({
             .map((item) => item.source)
         : [];
 
-    if (eligibleMultiSources.length > 1) {
+    if (eligibleMultiSources.length) {
       setLoading(true);
       setStreamingProgress({ done: 0, total: eligibleMultiSources.length });
       const accumulatedItems: ApiWork[] = [];
@@ -600,7 +628,7 @@ export function SearchPage({
                 filters,
                 scope: initialScope,
                 source: src,
-                mediaKind: parsedSelection.mediaKind,
+                ...parsedSelection,
                 limit: 12,
                 requestGeneration: current,
               },
@@ -610,6 +638,7 @@ export function SearchPage({
             if (res.items?.length) accumulatedItems.push(...res.items);
             const statuses = Array.isArray(res.sources) ? (res.sources as Array<{ source: string; status: string; code?: string }>) : [];
             accumulatedSources.push(...statuses);
+            groupBatches.current.set(src, { items: res.items ?? [], sources: statuses, nextCursor: res.page?.nextCursor });
           } catch (err) {
             if (controller.signal.aborted || current !== generation.current) return;
             accumulatedSources.push({
@@ -629,7 +658,7 @@ export function SearchPage({
       };
       void Promise.all(Array.from({ length: Math.min(4, eligibleMultiSources.length) }, () => runWorker())).finally(() => {
         if (!controller.signal.aborted && current === generation.current) {
-          searchCacheStore.set(searchKey, { items: accumulatedItems, sources: accumulatedSources, nextCursor: null });
+          saveVisit(searchKey, { items: accumulatedItems, sources: accumulatedSources, groups: groupBatches.current });
           setLoading(false);
           setStreamingProgress(undefined);
         }
@@ -659,7 +688,7 @@ export function SearchPage({
           const sources = Array.isArray(value.sources)
             ? (value.sources as Array<{ source: string; status: string; code?: string }>)
             : [];
-          searchCacheStore.set(searchKey, { items, sources, nextCursor: value.page?.nextCursor });
+          saveVisit(searchKey, { items, sources, nextCursor: value.page?.nextCursor });
           setResults(items);
           setNextCursor(value.page?.nextCursor);
           setSourceResults(sources);
@@ -672,7 +701,7 @@ export function SearchPage({
         if (!controller.signal.aborted && current === generation.current) setLoading(false);
       });
     return () => controller.abort();
-  }, [selection, initialQuery, initialKeywords, initialScope, initialSource, initialCursor, initialLimit, initialFilters, execution]);
+  }, [selection, initialQuery, initialKeywords, initialScope, initialSource, initialCursor, initialLimit, initialFilters, initialView, awaitingCatalog, execution]);
 
   const submitUrl = (
     queryValue: string,
@@ -695,9 +724,14 @@ export function SearchPage({
     String(limit) +
     '&view=' +
     encodeURIComponent(nextView) +
-    (filters ? '&filters=' + encodeURIComponent(filters) : '') +
+    (filters || (source && dateParams.has('filters')) ? '&filters=' + encodeURIComponent(filters) : '') +
     (queryValue === initialQuery && initialKeywords ? '&keywords=' + encodeURIComponent(initialKeywords) : '') +
     searchSelectionQuery();
+
+  const repeatSearch = () => {
+    searchVisits.delete(visitKey(initialFilters) ?? '');
+    setExecution(value => value + 1);
+  };
 
   const executeOrNavigate = (to: string) => {
     const params = new URL(to, window.location.origin).searchParams;
@@ -710,7 +744,7 @@ export function SearchPage({
       params.get('view') === initialView &&
       (params.get('filters') ?? '') === initialFilters
     ) {
-      setExecution((value) => value + 1);
+      repeatSearch();
     } else navigate(to);
   };
 
@@ -926,14 +960,14 @@ export function SearchPage({
             >
               {t('查看站点')}
             </a>
-            <button className="chip" onClick={() => setExecution((value) => value + 1)}>
+            <button className="chip" onClick={repeatSearch}>
               {t('重新查询')}
             </button>
           </StatusMessage>
         ))}
 
       {error ? (
-        <button className="chip" onClick={() => setExecution((value) => value + 1)}>
+        <button className="chip" onClick={repeatSearch}>
           {t('重试当前搜索')}
         </button>
       ) : null}
@@ -947,12 +981,19 @@ export function SearchPage({
         {view === 'grouped'
           ? [...new Set(results.map((work) => work.source))].map((src) => {
               const groupItems = results.filter((work) => work.source === src);
-              const fullSourceHref = submitUrl(initialQuery, initialScope, src, '', initialLimit, 'grid', initialFilters);
+              const batch = groupBatches.current.get(src);
+              const fullSourceHref = submitUrl(initialQuery, initialScope, src, '', batch ? 12 : initialLimit, 'grid', initialFilters)
+                + (initialFilters || dateParams.has('filters') ? '' : '&filters=');
               return (
                 <section className="section-block" key={src} aria-label={sourceLabel(src)}>
                   <div className="section-header" style={{ marginBottom: 12 }}>
                     <h2 style={{ margin: 0 }}>{sourceLabel(src)}</h2>
-                    <a href={fullSourceHref} onClick={(e) => navigateClick(e, navigate, fullSourceHref)}>
+                    <a href={fullSourceHref} onClick={event => navigateClick(event, href => {
+                      navigate(href);
+                      if (batch && location.href === new URL(href, location.origin).href) {
+                        saveVisit(ensureVisitKey(initialFilters), batch);
+                      }
+                    }, fullSourceHref)}>
                       {t('查看此站全部')} ({groupItems.length}+)
                     </a>
                   </div>

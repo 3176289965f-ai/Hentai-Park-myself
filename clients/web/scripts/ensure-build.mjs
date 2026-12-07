@@ -5,7 +5,8 @@ import {spawnSync} from 'node:child_process';
 const root=fileURLToPath(new URL('../',import.meta.url));
 const projects=['packages/source-contract','packages/domain-model','packages/source-runtime','packages/source-host','apps/browser-worker','apps/task-worker','apps/source-runner','apps/api'];
 async function missingOutputs(){
-  const expected=['apps/web/dist/index.html','assets/runtime/polyfills.js'];
+  const daemon = process.platform === 'win32' ? 'park-daemon.exe' : 'park-daemon';
+  const expected=['apps/web/dist/index.html','assets/runtime/polyfills.js',join('apps/api/dist',daemon)];
   for(const project of projects){
     for(const file of await readdir(join(root,project,'src'),{recursive:true})){
       if(file.endsWith('.ts')&&!file.endsWith('.d.ts'))expected.push(join(project,'dist',file.slice(0,-3)+'.js'));

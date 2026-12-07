@@ -268,6 +268,7 @@ export interface PluginErrorDetails {
 export interface PluginError {
   code: PluginErrorCode;
   message: string;
+  confirmationUrl?: string;
   status?: number;
   retryable?: boolean;
   details?: PluginErrorDetails;

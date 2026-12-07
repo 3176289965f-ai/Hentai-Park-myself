@@ -64,6 +64,10 @@ session.*.json
 **/doc/api/
 .flutter-plugins-dependencies
 /build/
+/target/
+/clients/android/app/build/
+/clients/android/build/
+/clients/android/local.properties
 /coverage/
 /test/
 
@@ -115,6 +119,9 @@ docs/superpowers/
 /clients/windows/**/obj/
 /clients/windows/.vs/
 /clients/windows/assets/
+/clients/apple/Generated/
+/clients/apple/Sources/ParkCore/park_ffi.swift
+/clients/apple/.build/
 /clients/windows/data/
 /clients/windows/downloads/
 /clients/windows/logs/

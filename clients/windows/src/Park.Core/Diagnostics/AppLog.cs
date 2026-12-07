@@ -51,13 +51,25 @@ public static partial class DiagnosticsSanitizer
         "requestId", "elapsedMs", "attempt", "bytes", "items", "generation",
     ];
 
+    // 站点声明只能贡献受枚举、数值或固定文案约束的字段；站点身份、操作和事件由宿主给出。
+    public static bool IsPluginField(string key) =>
+        key is "level" or "method" or "stage" or "outcome" or "code" or "status" or "reason" or "transport" or "message" ||
+        Array.IndexOf(NumericKeys, key) >= 0;
+
     public static Dictionary<string, string> FromError(Exception error)
     {
         if (error is not SourceError se)
         {
             return new Dictionary<string, string>(StringComparer.Ordinal)
             {
-                ["type"] = NonIdentRegex().Replace(error.GetType().Name, string.Empty),
+                ["type"] = error switch
+                {
+                    OperationCanceledException => nameof(OperationCanceledException),
+                    UnauthorizedAccessException => nameof(UnauthorizedAccessException),
+                    IOException => nameof(IOException),
+                    TimeoutException => nameof(TimeoutException),
+                    _ => nameof(Exception),
+                },
             };
         }
 
@@ -67,7 +79,8 @@ public static partial class DiagnosticsSanitizer
             ["message"] = se.RawMessage,
         };
         if (se.Status is { } st) map["status"] = st.ToString();
-        foreach (var (k, v) in se.Diagnostics) map[k] = v;
+        foreach (var (k, v) in se.Diagnostics)
+            if (IsPluginField(k)) map.TryAdd(k, v);
         return map;
     }
 
@@ -126,11 +139,8 @@ public static partial class DiagnosticsSanitizer
         }
 
         var type = Str("type");
-        if (type is not null)
-        {
-            var cleanedType = NonIdentRegex().Replace(type, string.Empty);
-            if (cleanedType.Length is > 0 and <= 64) result["type"] = cleanedType;
-        }
+        if (type is nameof(OperationCanceledException) or nameof(UnauthorizedAccessException)
+            or nameof(IOException) or nameof(TimeoutException) or nameof(Exception)) result["type"] = type;
 
         var msg = Str("message");
         if (msg is not null && msg.Length <= 200 && (L.HasMessage(msg) || (pluginHasMessage?.Invoke(msg) ?? false)))
@@ -150,8 +160,6 @@ public static partial class DiagnosticsSanitizer
     [GeneratedRegex(@"^(?:[a-zA-Z0-9-]+\.)*[a-zA-Z0-9-]+$")]
     private static partial Regex HostRegex();
 
-    [GeneratedRegex(@"[^A-Za-z0-9_]")]
-    private static partial Regex NonIdentRegex();
 }
 
 public sealed record DiagnosticRecord(long TimestampMs, IReadOnlyDictionary<string, string> Fields)
@@ -172,13 +180,17 @@ public sealed record DiagnosticRecord(long TimestampMs, IReadOnlyDictionary<stri
 public sealed class AppLog
 {
     public static AppLog Instance { get; } = new();
+    private static readonly Lock CrashGate = new();
 
     private readonly Lock _lock = new();
     private readonly LinkedList<DiagnosticRecord> _recent = new();
     private const int MaxMemoryEntries = 2000;
 
     public bool DebugEnabled { get; private set; }
-    public bool PersistentMode { get; set; }
+    public bool PersistentMode { get; private set; }
+    public bool DebugScheduled { get; private set; }
+    private readonly SemaphoreSlim _preferenceGate = new(1, 1);
+    private Task _diskTail = Task.CompletedTask;
     public bool StartupDebugNotice { get; set; }
 
     public event Action? Updated;
@@ -186,6 +198,7 @@ public sealed class AppLog
     public async Task InitializeAsync()
     {
         AppPaths.EnsureDirectories();
+        await Task.Run(CleanCrashHistory).ConfigureAwait(false);
         var prefPath = AppPaths.LogPreferencesFile;
         if (File.Exists(prefPath))
         {
@@ -198,7 +211,7 @@ public sealed class AppLog
                 {
                     DebugEnabled = true;
                     StartupDebugNotice = true;
-                    await SavePreferencesAsync(debugNextLaunch: false).ConfigureAwait(false);
+                    await SavePreferencesAsync(PersistentMode, debugNextLaunch: false).ConfigureAwait(false);
                 }
             }
             catch
@@ -206,16 +219,88 @@ public sealed class AppLog
                 // Log preference errors must never block app startup per DEVELOPMENT.md
             }
         }
+        try { await Task.Run(LoadRuntimeHistory).ConfigureAwait(false); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        Record(new Dictionary<string, object?> { ["event"] = "session", ["outcome"] = "started" });
     }
 
-    public void EnableDebugThisSession(bool enabled) => DebugEnabled = enabled;
-
-    public Task ScheduleDebugNextLaunchAsync(bool scheduled) => SavePreferencesAsync(debugNextLaunch: scheduled);
-
-    private Task SavePreferencesAsync(bool debugNextLaunch)
+    public async Task SetDebugModeAsync(bool active, bool scheduled)
     {
-        var json = JsonSerializer.Serialize(new { persistent = PersistentMode, debugNextLaunch });
-        return AppPaths.WriteTextAtomicAsync(AppPaths.LogPreferencesFile, json);
+        await _preferenceGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await SavePreferencesAsync(PersistentMode, scheduled).ConfigureAwait(false);
+            DebugEnabled = active;
+            DebugScheduled = scheduled;
+            Record(new Dictionary<string, object?> { ["event"] = "debug_mode", ["outcome"] = active ? "started" : "complete" });
+        }
+        finally { _preferenceGate.Release(); }
+    }
+
+    public async Task SetPersistentAsync(bool enabled)
+    {
+        await _preferenceGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await SavePreferencesAsync(enabled, DebugScheduled).ConfigureAwait(false);
+            Task pending;
+            lock (_lock)
+            {
+                PersistentMode = enabled;
+                if (!enabled)
+                {
+                    _recent.Clear();
+                    _diskTail = _diskTail.ContinueWith(_ => ClearRuntimeLogs(), TaskScheduler.Default);
+                }
+                pending = _diskTail;
+            }
+            await pending.ConfigureAwait(false);
+            Record(new Dictionary<string, object?> { ["event"] = "log_retention", ["outcome"] = enabled ? "started" : "complete" });
+        }
+        finally { _preferenceGate.Release(); }
+    }
+
+    private static Task SavePreferencesAsync(bool persistent, bool debugNextLaunch) =>
+        AppPaths.WriteTextAtomicAsync(AppPaths.LogPreferencesFile, JsonSerializer.Serialize(new { persistent, debugNextLaunch }));
+
+    private static string RuntimePath(int index)
+    {
+        var name = index == 0 ? "runtime.jsonl" : $"runtime.jsonl.{index}";
+        return Path.Combine(AppPaths.LogsDir, name);
+    }
+
+    private static void ClearRuntimeLogs()
+    {
+        for (int i = 0; i < 20; i++) File.Delete(RuntimePath(i));
+    }
+
+    private void LoadRuntimeHistory()
+    {
+        if (!PersistentMode) { ClearRuntimeLogs(); return; }
+        var retained = new LinkedList<DiagnosticRecord>();
+        for (int i = 0; i < 20 && retained.Count < MaxMemoryEntries; i++)
+        {
+            var file = RuntimePath(i);
+            if (!File.Exists(file)) continue;
+            var count = MaxMemoryEntries - retained.Count;
+            foreach (var line in File.ReadLines(file).TakeLast(count).Reverse())
+            {
+                try
+                {
+                    using var json = JsonDocument.Parse(line);
+                    var root = json.RootElement;
+                    if (!root.TryGetProperty("ts", out var time) || !time.TryGetInt64(out var ts) ||
+                        ts < 0 || ts > DateTimeOffset.MaxValue.ToUnixTimeMilliseconds() ||
+                        !root.TryGetProperty("fields", out var fields) || fields.ValueKind != JsonValueKind.Object) continue;
+                    var raw = fields.EnumerateObject().Where(p => p.Value.ValueKind == JsonValueKind.String)
+                        .GroupBy(p => p.Name).ToDictionary(g => g.Key, g => (object?)g.Last().Value.GetString());
+                    retained.AddLast(new DiagnosticRecord(ts, DiagnosticsSanitizer.Sanitize(raw)));
+                }
+                catch (JsonException) { }
+            }
+        }
+        lock (_lock) foreach (var item in retained) _recent.AddLast(item);
     }
 
     public void Record(IReadOnlyDictionary<string, object?> raw, Func<string, bool>? pluginCopy = null)
@@ -230,8 +315,9 @@ public sealed class AppLog
             _recent.AddFirst(entry);
             while (_recent.Count > MaxMemoryEntries)
                 _recent.RemoveLast();
+            var persistent = PersistentMode;
+            _diskTail = _diskTail.ContinueWith(_ => AppendDiskLineAsync(entry, persistent), TaskScheduler.Default).Unwrap();
         }
-        _ = AppendDiskLineAsync(entry);
         Updated?.Invoke();
     }
 
@@ -248,28 +334,92 @@ public sealed class AppLog
         Record(payload);
     }
 
-    public void RecordCrashSync(Exception ex)
+    private static string CrashLine(long timestamp) =>
+        JsonSerializer.Serialize(new { ts = timestamp, fields = new { @event = "crash", reason = "NATIVE_CRASH" } });
+
+    private static long? ReadCrashTimestamp(string line)
+    {
+        try
+        {
+            using var json = JsonDocument.Parse(line);
+            var row = json.RootElement;
+            if (row.ValueKind == JsonValueKind.Object && row.TryGetProperty("ts", out var stamp)
+                && stamp.ValueKind == JsonValueKind.Number && stamp.TryGetInt64(out var timestamp)
+                && timestamp is >= 0 and <= 253402300799999)
+                return timestamp;
+        }
+        catch (JsonException) { }
+        return null;
+    }
+
+    private static IReadOnlyList<long> RecentCrashes()
+    {
+        lock (CrashGate)
+        {
+            var recent = new Queue<long>();
+            foreach (var name in new[] { "crash.log.1", "crash.log" })
+            {
+                try
+                {
+                    var path = Path.Combine(AppPaths.LogsDir, name);
+                    if (!File.Exists(path)) continue;
+                    foreach (var line in File.ReadLines(path))
+                    {
+                        if (ReadCrashTimestamp(line) is not long timestamp) continue;
+                        recent.Enqueue(timestamp);
+                        if (recent.Count > 100) recent.Dequeue();
+                    }
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            return recent.ToArray();
+        }
+    }
+
+    private static void CleanCrashHistory()
+    {
+        lock (CrashGate)
+        {
+            foreach (var name in new[] { "crash.log", "crash.log.1" })
+            {
+                var path = Path.Combine(AppPaths.LogsDir, name);
+                if (!File.Exists(path)) continue;
+                try
+                {
+                    var clean = new StringBuilder();
+                    bool changed = false;
+                    foreach (var line in File.ReadLines(path))
+                    {
+                        if (ReadCrashTimestamp(line) is long timestamp)
+                        {
+                            var record = CrashLine(timestamp);
+                            clean.Append(record).Append('\n');
+                            changed |= record != line;
+                            continue;
+                        }
+                        changed = true;
+                    }
+                    if (changed) AppPaths.WriteTextAtomicAsync(path, clean.ToString()).GetAwaiter().GetResult();
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+    }
+
+    public void RecordCrashSync(Exception _)
     {
         try
         {
             AppPaths.EnsureDirectories();
             var crashPath = Path.Combine(AppPaths.LogsDir, "crash.log");
-            if (File.Exists(crashPath) && new FileInfo(crashPath).Length >= 256 * 1024)
+            lock (CrashGate)
             {
-                File.Move(crashPath, $"{crashPath}.1", overwrite: true);
+                if (File.Exists(crashPath) && new FileInfo(crashPath).Length >= 256 * 1024)
+                    File.Move(crashPath, $"{crashPath}.1", overwrite: true);
+                File.AppendAllText(crashPath, CrashLine(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) + "\n", Encoding.UTF8);
             }
-            var sanitized = DiagnosticsSanitizer.Sanitize(new Dictionary<string, object?>
-            {
-                ["event"] = "crash",
-                ["reason"] = "NATIVE_CRASH",
-                ["type"] = ex.GetType().Name,
-            });
-            var line = JsonSerializer.Serialize(new
-            {
-                ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                fields = sanitized,
-            }) + "\n";
-            File.AppendAllText(crashPath, line, Encoding.UTF8);
         }
         catch
         {
@@ -312,20 +462,26 @@ public sealed class AppLog
         {
             sb.AppendLine(entry.FormattedLine);
         }
+        foreach (var timestamp in RecentCrashes().Reverse())
+        {
+            var time = DateTimeOffset.FromUnixTimeMilliseconds(timestamp).ToLocalTime();
+            sb.AppendLine($"[{time:yyyy-MM-dd HH:mm:ss.fff}] event=crash reason=NATIVE_CRASH");
+        }
         return sb.ToString();
     }
 
-    private async Task AppendDiskLineAsync(DiagnosticRecord entry)
+    private static async Task AppendDiskLineAsync(DiagnosticRecord entry, bool persistent)
     {
         try
         {
             var logPath = Path.Combine(AppPaths.LogsDir, "runtime.jsonl");
-            var maxBytes = PersistentMode ? 5 * 1024 * 1024 : 1024 * 1024;
-            if (File.Exists(logPath) && new FileInfo(logPath).Length >= maxBytes)
-            {
-                File.Move(logPath, $"{logPath}.1", overwrite: true);
-            }
+            var maxBytes = persistent ? 5 * 1024 * 1024 : 1024 * 1024;
             var jsonLine = JsonSerializer.Serialize(new { ts = entry.TimestampMs, fields = entry.Fields }) + "\n";
+            if (File.Exists(logPath) && new FileInfo(logPath).Length + Encoding.UTF8.GetByteCount(jsonLine) > maxBytes)
+            {
+                for (int i = persistent ? 18 : 0; i >= 0; i--)
+                    if (File.Exists(RuntimePath(i))) File.Move(RuntimePath(i), RuntimePath(i + 1), overwrite: true);
+            }
             await File.AppendAllTextAsync(logPath, jsonLine, Encoding.UTF8).ConfigureAwait(false);
         }
         catch

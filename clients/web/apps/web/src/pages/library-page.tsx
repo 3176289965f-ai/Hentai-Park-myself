@@ -1,8 +1,9 @@
-import { useContext, useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useState } from 'react';
 import { EmptyState, SegmentedTabs, StatusMessage, confirmAction } from '@hentai-park/design-system';
-import { chapterIdentityKey, workIdentityKey } from '@hentai-park/domain-model';
-import { allPages, api, request, type ApiWork, type LibraryEntry } from '../api.js';
-import { CategoryNames, SourceNames, identityMatches, navigateClick } from '../app/app-context.js';
+import { workIdentityKey } from '@hentai-park/domain-model';
+import { allPages, api, historyScopeKey, request, type ApiWork, type LibraryEntry } from '../api.js';
+import { CategoryCatalog, SourceNames, identityMatches, navigateClick } from '../app/app-context.js';
+import { categoryLabels, domainOrder } from '../browse-ui.js';
 import { CategoryEditor } from '../collection-controls.js';
 import { CoverImage } from '../cover-image.js';
 import { LibraryManagement } from '../data-controls.js';
@@ -27,9 +28,10 @@ export function LibraryPage({
   const prefs = usePreferences();
   const p = prefs.settings;
   const shared = useSharedState();
-  const categoryNames = useContext(CategoryNames);
+  const categoryNames = useContext(CategoryCatalog).names;
   const sourceNames = useContext(SourceNames);
   const historyCategories = new URLSearchParams(window.location.search).get('categories') ?? undefined;
+  const historyMode = view === 'history' || view === 'continue';
   const version = useServerVersion();
   const [checking, setChecking] = useState(false);
   const [checkMessage, setCheckMessage] = useState('');
@@ -43,7 +45,9 @@ export function LibraryPage({
       ]);
       return { library, history, works: works.items, failures: 0 };
     },
-    [version, historyCategories],
+    [historyCategories],
+    undefined,
+    { refreshKey: version },
   );
   const updatesFeed = useAsync(
     (signal) => (view === 'recent' ? api.libraryUpdates({ limit: 100 }, signal) : Promise.resolve(undefined)),
@@ -57,7 +61,7 @@ export function LibraryPage({
     try {
       const result = await request<{ checked: number; updated: number; failed?: number }>('/api/v1/library/check-updates', {
         method: 'POST',
-        body: '{}',
+        body: JSON.stringify(category ? { category } : {}),
       });
       setCheckMessage(`${t('检查完成')} · ${result.checked} / +${result.updated}`);
       window.dispatchEvent(new Event('hp:invalidate'));
@@ -68,15 +72,14 @@ export function LibraryPage({
     }
   };
 
-  const previous = useRef<typeof state.data>(undefined);
-  if (state.data) previous.current = state.data;
-  const data = state.data ?? previous.current;
+  const data = state.data;
 
   const params = new URLSearchParams(window.location.search);
   const display = params.get('display') ?? String(p[view === 'history' || view === 'continue' ? 'historyDisplay' : 'libraryDisplay']);
-  const sort = params.get('sort') ?? String(p.librarySort);
+  const sort = params.get('sort') ?? (historyMode ? 'read' : String(p.librarySort));
   const ascending = p.librarySortAsc === true;
   const filter = params.get('q') ?? '';
+  const historySource = params.get('source') ?? '';
   const requestedPage = Number(params.get('page'));
   const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
   const pageSize = 24;
@@ -124,7 +127,7 @@ export function LibraryPage({
   };
 
   const allRows = (data?.library ?? [])
-    .filter((item) => (category ? item.categoryIds.includes(category) : item.favorite))
+    .filter((item) => item.favorite && (!category || item.categoryIds.includes(category)))
     .filter(matches)
     .filter(extraMatch)
     .filter((item) => view !== 'recent' || Boolean(byKey.get(workIdentityKey({ source: item.source, id: item.workId }))?.contentUpdatedAt))
@@ -138,6 +141,7 @@ export function LibraryPage({
   const categories = [...new Set((data?.library ?? []).flatMap((item) => item.categoryIds))].sort();
 
   const history = (data?.history ?? [])
+    .filter((item) => !historySource || item.source === historySource)
     .filter(matches)
     .filter((item) => view !== 'continue' || (item.readState !== 'read' && (item.pageCount == null || item.page == null || item.page + 1 < item.pageCount)))
     .sort((a, b) =>
@@ -149,7 +153,6 @@ export function LibraryPage({
         : (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''),
     );
 
-  const historyMode = view === 'history' || view === 'continue';
   const total = historyMode ? history.length : view === 'recent' ? updatesFeed.data?.items.length ?? 0 : allRows.length;
 
   const [selected, setSelected] = useState<string[]>([]);
@@ -170,7 +173,7 @@ export function LibraryPage({
     setSelectionError('');
     try {
       if (historyMode) {
-        await request('/api/v1/history', { method: 'DELETE', body: JSON.stringify({ scopeKeys: selected }) });
+        await api.deleteHistoryEntries(selected);
         setSelected([]);
       } else {
         const results = await Promise.allSettled(
@@ -202,7 +205,42 @@ export function LibraryPage({
   useEffect(() => {
     setSelected([]);
     setSelectionError('');
-  }, [historyMode]);
+  }, [view, historySource, historyCategories, category, filter]);
+
+  const historySelectionActive = historyMode && selected.length > 0 && !selectionBusy;
+  useEffect(() => {
+    if (!historySelectionActive) return;
+    const cancelSelection = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || document.querySelector('dialog[open]')) return;
+      event.preventDefault();
+      setSelected([]);
+    };
+    window.addEventListener('keydown', cancelSelection);
+    return () => window.removeEventListener('keydown', cancelSelection);
+  }, [historySelectionActive]);
+
+  const clearHistoryScope = async () => {
+    const scope = [historySource && (sourceNames[historySource] ?? historySource),
+      historyCategories?.split(',').map(key => t(categoryLabels[key] ?? key)).join(' / ')]
+      .filter(Boolean).join(' · ');
+    if (!await confirmAction({
+      title: scope ? t('清空此范围的访问历史？') : t('清空全部访问历史？此操作不删除收藏或下载。'),
+      description: scope || undefined,
+      confirmLabel: t('清空历史'),
+      danger: true,
+    })) return;
+    setSelectionBusy(true);
+    setSelectionError('');
+    try {
+      await api.clearHistoryScope(historySource || undefined, historyCategories);
+      setSelected([]);
+      window.dispatchEvent(new Event('hp:invalidate'));
+    } catch (error) {
+      setSelectionError(errorMessage(error));
+    } finally {
+      setSelectionBusy(false);
+    }
+  };
 
   const distinctLibrarySources = [...new Set((data?.library ?? []).map((row) => row.source))];
 
@@ -232,9 +270,10 @@ export function LibraryPage({
           {t('酒馆')}
         </a>
         {historyMode ? (
-          <a className="chip" href="#library-management">
-            {t('管理历史')}
-          </a>
+          <button className="chip danger-action" disabled={selectionBusy || !state.data || !data?.history.some((row) => !historySource || row.source === historySource)}
+            onClick={() => void clearHistoryScope()}>
+            {t('清空历史')}
+          </button>
         ) : null}
       </PageHeader>
 
@@ -256,7 +295,7 @@ export function LibraryPage({
                 )}
                 works={data?.works ?? []}
                 sources={sourceState.data ?? []}
-                categories={categoryNames}
+                incognito={p.incognito === true}
                 onComplete={(failed) => setSelected(failed.map((item) => workIdentityKey({ source: item.source, id: item.workId })))}
               />
             </>
@@ -270,10 +309,10 @@ export function LibraryPage({
         </div>
       ) : null}
 
-      <details className="browse-tools" open={historyMode}>
+      {!historyMode && <details className="browse-tools">
         <summary>{t('分类与历史管理')}</summary>
         <LibraryManagement />
-      </details>
+      </details>}
 
       {!historyMode ? (
         <div className="action-row" style={{ alignItems: 'center', justifyContent: 'space-between' }}>
@@ -305,29 +344,49 @@ export function LibraryPage({
       <div className="history-toolbar">
         <div className="history-primary-filters">
           <label>
-            {t('查找收藏')}
-            <input aria-label={t('查找收藏')} value={filter} onChange={(event) => navigate(url({ q: event.target.value, page: '' }))} />
+            {t(historyMode ? '搜索' : '查找收藏')}
+            <input value={filter} onChange={(event) => navigate(url({ q: event.target.value, page: '' }))} />
           </label>
+          {historyMode && <label>
+            {t('内容范围')}
+            <select value={historyCategories ?? 'all'} onChange={(event) => navigate(url({
+              categories: event.target.value === 'all' ? '' : event.target.value, source: '', page: '',
+            }))}>
+              <option value="all">{t('全部')}</option>
+              {historyCategories !== undefined && !domainOrder.some(key => key === historyCategories) &&
+                <option value={historyCategories}>{historyCategories.split(',').map(key => t(categoryLabels[key] ?? key)).join(' / ') || t('没有结果')}</option>}
+              {domainOrder.map(key => <option key={key} value={key}>{t(categoryLabels[key] ?? key)}</option>)}
+            </select>
+          </label>}
+          {historyMode && <label>
+            {t('筛选站点')}
+            <select value={historySource} onChange={(event) => navigate(url({ source: event.target.value, page: '' }))}>
+              <option value="">{t('全部站点')}</option>
+              {[...new Set([historySource, ...(data?.history ?? []).map((entry) => entry.source)].filter(Boolean))].sort().map((source) =>
+                <option key={source} value={source}>{sourceNames[source] ?? source}</option>)}
+            </select>
+          </label>}
           <label>
             {t('排序')}
             <select
-              aria-label={t('收藏排序')}
+              aria-label={t(historyMode ? '排序' : '收藏排序')}
               value={sort}
               onChange={(event) => {
                 const value = event.target.value;
-                void prefs.save({ librarySort: value }).then(() => navigate(url({ sort: value, page: '' })));
+                if (historyMode) navigate(url({ sort: value, page: '' }));
+                else void prefs.save({ librarySort: value }).then(() => navigate(url({ sort: value, page: '' })));
               }}
             >
-              <option value="added">{t('收藏时间')}</option>
+              {!historyMode && <option value="added">{t('收藏时间')}</option>}
               <option value="read">{t('阅读时间')}</option>
-              <option value="updated">{t('最近更新')}</option>
+              {!historyMode && <option value="updated">{t('最近更新')}</option>}
               <option value="title">{t('标题')}</option>
             </select>
           </label>
           <label>
             {t('视图')}
             <select
-              aria-label={t('收藏视图')}
+              aria-label={t(historyMode ? '历史视图' : '收藏视图')}
               value={display}
               onChange={(event) => {
                 const value = event.target.value;
@@ -341,7 +400,7 @@ export function LibraryPage({
             </select>
           </label>
         </div>
-        <details className="history-advanced">
+        {!historyMode && <details className="history-advanced">
           <summary>{t('筛选与显示')}</summary>
           <div className="history-advanced-fields">
             <PreferenceFields
@@ -376,7 +435,7 @@ export function LibraryPage({
               </div>
             ) : null}
           </div>
-        </details>
+        </details>}
       </div>
 
       {!historyMode && view !== 'recent' ? (
@@ -414,9 +473,7 @@ export function LibraryPage({
                 const href = entry.chapterId
                   ? (play ? '/watch/' : '/read/') + [entry.source, entry.workId, entry.chapterId].map(encodeURIComponent).join('/')
                   : workHref;
-                const rowKey = entry.chapterId
-                  ? chapterIdentityKey({ source: entry.source, workId: entry.workId, chapterId: entry.chapterId })
-                  : workIdentityKey({ source: entry.source, id: entry.workId });
+                const rowKey = historyScopeKey(entry);
                 return (
                   <li key={rowKey}>
                     <label>

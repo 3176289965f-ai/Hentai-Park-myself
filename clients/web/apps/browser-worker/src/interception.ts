@@ -7,7 +7,7 @@ export interface ProtocolSession {
 }
 export interface BrowserResponseBoundary {
   maxBytes: number;
-  captureUrls?: Set<string>;
+  captureUrls?: ReadonlySet<string>;
   response?: (
     request: { url: string; method: string },
     response: { status: number; headers: Record<string, string>; body: string; url: string },

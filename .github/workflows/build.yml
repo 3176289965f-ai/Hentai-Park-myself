@@ -32,11 +32,13 @@ jobs:
         if: matrix.platform == 'android'
         with: {distribution: temurin, java-version: '17', cache: gradle}
       - uses: subosito/flutter-action@v2
+        if: matrix.platform == 'ios'
         with: {channel: stable, flutter-version: '3.47.7', cache: true}
       - uses: maxim-lobanov/setup-xcode@v1
         if: matrix.platform == 'ios'
         with: {xcode-version: latest-stable}
       - run: flutter pub get
+        if: matrix.platform == 'ios'
       - run: node tools/platform_build.mjs metadata
       - name: Android signing configuration
         if: matrix.platform == 'android'
@@ -61,17 +63,25 @@ jobs:
           NODE
             echo 'ANDROID_SIGNED=true' >> "$GITHUB_ENV"
           else
+            if [ '${{ inputs.release }}' = true ]; then
+              echo '正式分发需要 Android 发布签名配置。' >&2
+              exit 1
+            fi
             echo 'ANDROID_SIGNED=false' >> "$GITHUB_ENV"
             echo '未配置 Android 密钥：仅编译，不分发无签名 APK。' >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Android build
+      - uses: gradle/actions/setup-gradle@v4
+        if: matrix.platform == 'android'
+        with: {gradle-version: '9.3.1'}
+      - name: Build Android Compose
         if: matrix.platform == 'android'
         run: |
-          if [ "$ANDROID_SIGNED" = 'true' ]; then
-            flutter build apk --release --split-per-abi
-          else
-            flutter build apk --release --split-per-abi --android-project-arg=verifyUnsignedBuild=true
-          fi
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          sdk="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -1)"
+          "$sdk" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+          npm install --global pnpm@10.33.2
+          pnpm --dir clients/web install --frozen-lockfile
+          gradle -p clients/android :app:assembleRelease --max-workers=2 --no-daemon
       - name: Prepare iOS signing
         if: matrix.platform == 'ios'
         env:

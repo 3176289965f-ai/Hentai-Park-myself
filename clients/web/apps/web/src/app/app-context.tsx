@@ -4,7 +4,14 @@ import type { ApiWork, Source } from '../api.js';
 
 export const SourceCatalog = createContext<{ data?: Source[]; loading: boolean; error?: unknown }>({ loading: true });
 export const SourceNames = createContext<Record<string, string>>({});
-export const CategoryNames = createContext<Record<string, string>>({});
+export type LibraryCategory = { id: string; name: string; version: number; sort: number };
+export const CategoryCatalog = createContext<{
+  names: Record<string, string>;
+  items: LibraryCategory[];
+  loading: boolean;
+  error?: unknown;
+  retry: () => void;
+}>({ names: {}, items: [], loading: true, retry: () => {} });
 
 export type Route = { path: string; label: string; href?: string };
 export const routes: Route[] = [
@@ -47,7 +54,7 @@ export function canSearchTag(tag: WorkTag) {
   return Boolean(tag.keyword || (tag.filters && Object.keys(tag.filters).length));
 }
 
-export function hrefFor(work: ApiWork) {
+export function hrefFor(work: Pick<ApiWork, 'source' | 'workId' | 'category' | 'presentation'>) {
   if (work.presentation === 'post') {
     return '/post/' + [work.source, work.workId].map(encodeURIComponent).join('/');
   }

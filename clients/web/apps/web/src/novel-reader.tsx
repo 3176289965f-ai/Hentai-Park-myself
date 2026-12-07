@@ -27,6 +27,8 @@ interface NovelReaderProps {
 }
 interface Note {
   id: string;
+  chapterId: string;
+  chapterTitle?: string;
   offset: number;
   endOffset?: number;
   quote: string;
@@ -93,6 +95,9 @@ function renderHighlightedParagraph(
 export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelReaderProps) {
   const chrome = useReadingChrome();
   const panel = useRef<HTMLDivElement>(null);
+  const searchDialog = useRef<HTMLDialogElement>(null);
+  const searchButton = useRef<HTMLButtonElement>(null);
+  const [search, setSearch] = useState('');
   const panelFocus = useRef<HTMLElement | null>(null);
   const panelSelection = useRef<{ offset: number; endOffset: number; quote: string } | undefined>(undefined);
   const prefs = usePreferences();
@@ -121,6 +126,16 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
   );
   const body = useMemo(() => paragraphs.join('\n\n'), [paragraphs]);
   const isRtlContent = useMemo(() => /[\u0600-\u06ff\u0590-\u05ff]/.test(body.slice(0, 600)), [body]);
+  const chapterMatches = useMemo(() => {
+    const matches: number[] = [];
+    if (!search.trim()) return matches;
+    const pattern = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
+    for (const hit of body.matchAll(pattern)) {
+      matches.push(hit.index);
+      if (matches.length === 500) break;
+    }
+    return matches;
+  }, [body, search]);
   const offsets = useMemo(() => {
     let n = 0;
     return paragraphs.map((para) => {
@@ -141,6 +156,11 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
   const [size, setSize] = useState(22);
   const [theme, setTheme] = useState('paper');
   const [notes, setNotes] = useState<Note[]>([]);
+  const [editing, setEditing] = useState<Note>();
+  const [draft, setDraft] = useState('');
+  const editDialog = useRef<HTMLDialogElement>(null);
+  const [loadedNotes, setLoadedNotes] = useState(false);
+  const chapterNotes = useMemo(() => notes.filter(note => note.chapterId === reader.chapterId), [notes, reader.chapterId]);
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [noteText, setNoteText] = useState('');
@@ -172,8 +192,8 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
   const path = '/api/v1/novel-notes/' + [reader.source, reader.workId, reader.chapterId].map(encodeURIComponent).join('/');
   const refresh = useCallback(
     async (signal?: AbortSignal) => {
-      const value = await request<{ items: Note[] }>(path, { signal });
-      if (!signal?.aborted) setNotes(value.items);
+      const value = await request<{ items: Note[] }>(path + '?scope=work', { signal });
+      if (!signal?.aborted) { setNotes(value.items); setLoadedNotes(true); }
     },
     [path],
   );
@@ -223,6 +243,22 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
     });
     return () => cancelAnimationFrame(frame);
   }, [reader.source, reader.workId, reader.chapterId, body, locate]);
+
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const id = url.searchParams.get('note');
+    if (!id || !loadedNotes) return;
+    const note = notes.find((item) => item.id === id && item.chapterId === reader.chapterId);
+    if (note) {
+      locate(note.offset);
+      save.current(note.offset);
+    } else {
+      setNoticeTarget('controls');
+      setNotice(t('标注已变化，请刷新后重试。'));
+    }
+    url.searchParams.delete('note');
+    history.replaceState(history.state, '', url);
+  }, [loadedNotes, notes, reader.chapterId, locate]);
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -368,14 +404,20 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
     }
     let frame = 0;
     let last = 0;
+    let remainder = 0;
     const tick = (time: number) => {
       if (!document.hidden) {
         if (last) {
           manualScroll.current = true;
-          window.scrollBy(0, (Number(p.novelAutoScroll) * Math.min(time - last, 100)) / 1000);
+          remainder += Number(p.novelAutoScroll) * Math.min(time - last, 100) / 1000;
+          const pixels = Math.floor(remainder);
+          if (pixels > 0) {
+            window.scrollBy({top: pixels, behavior: 'instant'});
+            remainder -= pixels;
+          }
         }
         last = time;
-        if ((root.current?.getBoundingClientRect().bottom ?? Infinity) < innerHeight) {
+        if ((root.current?.getBoundingClientRect().bottom ?? Infinity) <= innerHeight + 1) {
           setAuto(false);
           return;
         }
@@ -462,6 +504,23 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
       window.getSelection()?.removeAllRanges();
       setActiveSelection(undefined);
       showToast(bookmark ? t('书签已保存。') : t('标注已保存。'), 'success');
+    } catch (error) {
+      setNotice(t('保存失败：') + String((error as Error).message));
+    } finally {
+      if (alive.current) setBusy(false);
+    }
+  };
+
+  const saveEditedNote = async () => {
+    if (!editing || busy) return;
+    setBusy(true);
+    try {
+      await request('/api/v1/novel-notes/' + encodeURIComponent(editing.id), {
+        method: 'PATCH',
+        body: JSON.stringify({note: draft, version: editing.version, requestKey: crypto.randomUUID()}),
+      });
+      await refresh();
+      editDialog.current?.close();
     } catch (error) {
       setNotice(t('保存失败：') + String((error as Error).message));
     } finally {
@@ -718,6 +777,17 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
           <summary>{t('阅读辅助')}</summary>
           <div className="reader-controls novel-reading-actions">
             <ReaderOrientation value={p.novelOrientation} />
+            <button type="button" className="chip" ref={searchButton} onClick={() => {
+              setSearch('');
+              searchDialog.current?.showModal();
+            }}>{t('本章搜索')}</button>
+
+            <button type="button" className="chip" disabled={!body.length} onClick={() => {
+              if (chrome.mobile && chrome.open) chrome.toggle();
+              locate(body.length);
+              save.current(body.length);
+              setPosition(last => ({...last,offset:body.length}));
+            }}>{t('标记本章已读')}</button>
             {!auto ? (
               <button className="chip" disabled={paged} onClick={() => setAuto(true)}>
                 {t('开始自动滚动')}
@@ -804,16 +874,25 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
               <button
                 className="chip"
                 onClick={() => {
+                  if (note.chapterId !== reader.chapterId) {
+                    const path = [reader.source, reader.workId, note.chapterId].map(encodeURIComponent).join('/');
+                    location.assign('/read/' + path + '?note=' + encodeURIComponent(note.id));
+                    return;
+                  }
                   locate(note.offset);
                   save.current(note.offset);
                 }}
               >
-                {note.bookmark ? t('书签') : t('标注')}
+                {note.chapterTitle} · {note.bookmark ? t('书签') : t('标注')}
                 {t(' · 位置 ')}
                 {note.offset}
               </button>
               <blockquote style={{ whiteSpace: 'pre-wrap' }}>{note.quote}</blockquote>
               {note.note ? <p>{note.note}</p> : null}
+              <button className="chip" disabled={busy} onClick={() => {
+                setEditing(note); setDraft(note.note ?? ''); setNotice('');
+                editDialog.current?.showModal();
+              }}>{t('编辑')}</button>
               <button className="chip danger-action" disabled={busy} onClick={() => void remove(note.id)}>
                 {t('删除此')}
                 {note.bookmark ? t('书签') : t('标注')}
@@ -906,7 +985,7 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
                   textIndent: p.novelIndent ? '2em' : 0,
                 }}
               >
-                {renderHighlightedParagraph(paragraph, offsets[index] ?? 0, notes, (note) => {
+                {renderHighlightedParagraph(paragraph, offsets[index] ?? 0, chapterNotes, (note) => {
                   showToast(note.note ? `${t('标注')}：${note.note}` : t('已高亮标注'));
                 })}
               </p>
@@ -920,6 +999,38 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
           {!chrome.mobile ? <SelectedTextTranslation /> : null}
         </article>
       </div>
+
+      <dialog ref={editDialog} className="reader-directory-dialog" aria-label={t('标注备注')}
+        onClose={() => {setEditing(undefined); setDraft(''); setNotice('');}}>
+        <label>{t('标注备注')}<textarea value={draft} maxLength={20000}
+          onChange={event => setDraft(event.target.value)} /></label>
+        {notice && editing ? <p role="alert">{notice}</p> : null}
+        <button className="chip" disabled={busy} onClick={() => editDialog.current?.close()}>{t('取消')}</button>
+        <button className="chip" disabled={busy} onClick={() => void saveEditedNote()}>{t('保存')}</button>
+      </dialog>
+      <dialog ref={searchDialog} className="reader-directory-dialog" aria-label={t('本章搜索')}
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            event.stopPropagation();
+            event.currentTarget.close();
+          }
+        }}
+        onClose={() => searchButton.current?.focus({ preventScroll: true })}>
+        <header><h2>{t('本章搜索')}</h2>
+          <button type="button" className="chip" onClick={() => searchDialog.current?.close()}>{t('关闭')}</button>
+        </header>
+        <label>{t('搜索正文')}<input type="search" value={search} onChange={(event) => setSearch(event.target.value)} /></label>
+        {search.trim() && !chapterMatches.length ? <p role="status">{t('没有结果')}</p> : null}
+        <ol>{chapterMatches.map((at) => <li key={at}><button type="button" className="chip" onClick={() => {
+          searchDialog.current?.close();
+          if (chrome.mobile && chrome.open) chrome.toggle();
+          locate(at);
+          save.current(at);
+          setPosition((old) => ({ ...old, offset: at }));
+        }}>{body.slice(safeOffset(body, Math.max(0, at - 24)), at)}<mark>{body.slice(at, at + search.length)}</mark>
+          {body.slice(at + search.length, safeOffset(body, Math.min(body.length, at + search.length + 64)))}</button></li>)}</ol>
+      </dialog>
 
       {activeSelection ? (
         <div className="novel-selection-bar" role="toolbar" aria-label={t('选区操作')}>

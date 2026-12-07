@@ -19,6 +19,15 @@ export function registerSourceManagementRoutes(router:FastifyInstance,operations
   router.get('/sources/:key/settings',async request=>{const source=sourceKey(request);await restore(source);return operations.settings(source);});
   router.patch('/sources/:key/settings',async(request,reply)=>{const source=sourceKey(request),body=bodyObject(request.body);return write(request,reply,'sources.settings',body,source,()=>operations.updateSettings(source,body));});
   router.get('/sources/:key/account',async request=>{const source=sourceKey(request);await restore(source);return operations.accountStatus(source,options.signal?.(request));});
+  router.delete('/sources/:key/cookies', async (request,reply) => {
+    const source = sourceKey(request);
+    const body = bodyObject(request.body ?? {});
+    if (Object.keys(body).some(key => key !== 'requestKey')) throw invalid();
+    return write(request, reply, 'sources.clearCookies', body, source, async () => {
+      await operations.host.clearSiteCookies(source);
+      return { source, status: 'completed' };
+    });
+  });
   for(const operation of ['logout','managed'] as const)router.post('/sources/:key/'+operation,async(request,reply)=>{const source=sourceKey(request),body=bodyObject(request.body??{});return write(request,reply,'sources.'+operation,body,source,()=>operations.execute(source,operation,body,options.signal?.(request)));});
   router.delete('/sources/:key',async(request,reply)=>{const source=sourceKey(request),body=bodyObject(request.body??{});return write(request,reply,'sources.uninstall',body,source,()=>operations.uninstall(source));});
   const packages=options.packages;if(packages){

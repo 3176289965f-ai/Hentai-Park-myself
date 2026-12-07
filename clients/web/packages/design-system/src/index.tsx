@@ -328,7 +328,14 @@ export function AdaptiveSheet({
       className={`adaptive-sheet adaptive-sheet-${side}`}
       aria-labelledby={titleId}
       style={dragOffset > 0 ? { transform: `translateY(${dragOffset}px)` } : undefined}
-      onClose={() => {
+      onCancel={(event) => {
+        if (event.target !== event.currentTarget) return;
+        event.preventDefault();
+        setDragOffset(0);
+        onClose();
+      }}
+      onClose={(event) => {
+        if (event.target !== event.currentTarget) return;
         setDragOffset(0);
         onClose();
       }}
@@ -369,7 +376,7 @@ export function AdaptiveSheet({
 
 export interface ConfirmOptions {
   title: string;
-  description?: string;
+  description?: ReactNode;
   confirmLabel?: string;
   cancelLabel?: string;
   danger?: boolean;

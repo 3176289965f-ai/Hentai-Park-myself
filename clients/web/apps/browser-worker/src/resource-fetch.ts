@@ -4,8 +4,16 @@ import {createGuardedContext} from './guarded-context.js';
 /** Bounded public GET using Chromium's transport, including JSON attachment responses. */
 export async function fetchBrowserResource(url:string,domains:string[],options:{signal?:AbortSignal;maxBytes?:number}={}):Promise<Response>{
   let expected=new URL(url).href,captured:NetworkResponse|undefined;
-  const guard=await createGuardedContext({domains,browserNetwork:true,signal:options.signal,maxResourceBytes:options.maxBytes??512000,
-    response:async(request,response)=>{if(request.url!==expected||request.method!=='GET')return;if([301,302,303,307,308].includes(response.status)&&response.headers.location)expected=new URL(response.headers.location,expected).href;else captured=response;}});
+  const captureResponseUrls=new Set([expected]);
+  const guard=await createGuardedContext({domains,browserNetwork:true,signal:options.signal,maxResourceBytes:options.maxBytes??512000,captureResponseUrls,
+    response:async(request,response)=>{
+      if(request.url!==expected||request.method!=='GET')return;
+      if([301,302,303,307,308].includes(response.status)&&response.headers.location){
+        captureResponseUrls.delete(expected);
+        expected=new URL(response.headers.location,expected).href;
+        captureResponseUrls.add(expected);
+      }else captured=response;
+    }});
   try{
     // JSON may carry Content-Disposition: attachment. The guarded response hook
     // already read its bounded body before Chromium starts (and cancels) a download.

@@ -4,6 +4,7 @@ import {buildTavernPrompt,buildWritingPrompt,tavernSettings,selectTavernLore} fr
 import {readTavernStream} from './tavern-stream.js';
 import {TavernConnections,normalizeConnectionEndpoint} from './tavern-connections.js';
 import {WorldbookTerms} from './worldbook-terms.js';
+import type {WebDaemon} from './daemon.js';
 import type {DatabaseSync} from 'node:sqlite';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {requestPinnedStream} from '@hentai-park/source-host';
@@ -11,6 +12,7 @@ import {toPluginError,type PluginManifest} from '@hentai-park/source-contract';
 import type {SourceCatalog} from './catalog.js';
 import type {ContentRouteOptions} from './content-routes.js';
 import {contentError,contentObject,contentText,contentUrl} from './content-model.js';
+import {GameTransfers,type GameFileTicket} from './game-transfers.js';
 import {GameSessions} from './game-sessions.js';
 import {join,resolve} from 'node:path';
 import {once} from 'node:events';
@@ -29,9 +31,9 @@ export class TavernLibrary {
  save(source:string,workId:string,asset:{kind:string;format:string;data:Row;originalPng?:string},version?:number){const prior=this.db.prepare('SELECT asset_id,version FROM tavern_assets WHERE source=? AND work_id=?').get(source,workId);if(prior&&version!==undefined&&Number(prior.version)!==version)throw contentError('CONFLICT',409);const id=String(prior?.asset_id??randomUUID()),now=new Date().toISOString();const data=boundedJson(asset.data);if(asset.originalPng){if(!/^[A-Za-z0-9+/]+={0,2}$/.test(asset.originalPng)||Buffer.from(asset.originalPng,'base64').length>LIMIT)throw contentError();data.originalPng=asset.originalPng;}this.db.prepare('INSERT INTO tavern_assets(asset_id,source,work_id,kind,format,data_json,updated_at,version) VALUES(?,?,?,?,?,?,?,1) ON CONFLICT(source,work_id) DO UPDATE SET kind=excluded.kind,format=excluded.format,data_json=excluded.data_json,updated_at=excluded.updated_at,version=tavern_assets.version+1').run(id,source,workId,asset.kind,asset.format,JSON.stringify(data),now);return this.get(id);}
  update(assetId:string, data:Row, version:number,copy=false,portrait?:unknown){
   const prior=this.get(assetId);
-  if(!Number.isSafeInteger(version)||version!==Number(prior.version))throw contentError('CONFLICT',409);
+  if(!Number.isSafeInteger(version)||version<1||(!copy&&version!==Number(prior.version)))throw contentError('CONFLICT',409);
   const parsed=parseTavernAsset({kind:prior.kind,format:'json',data});
-  const image=portrait??prior.originalPng;
+  const image=portrait??(copy && version!==Number(prior.version)?undefined:prior.originalPng);
   if(image && prior.kind!=='character')throw contentError();
   const png=image?writeTavernPng(Buffer.from(contentText(image,LIMIT*2),'base64'),parsed.data):undefined;
   return this.save(copy?'local':String(prior.source),copy?randomUUID():String(prior.workId),{...parsed,...(png?{format:'png',originalPng:png.toString('base64')}:{})},version);
@@ -89,8 +91,11 @@ export class TavernLibrary {
   return {...result,inspection:assetId===undefined?undefined:prompt.messages,matchedEntries:prompt.matchedEntries,unsupportedEntries:prompt.unsupportedEntries,trimmedHistory:prompt.trimmedHistory};
  }
 }
-export function registerSpecialRoutes(app:FastifyInstance,catalog:SourceCatalog,db:DatabaseSync,options:ContentRouteOptions&{dataDirectory?:string}){
- const configured=options.dataDirectory??process.env.DATA_DIR??'test/special-content',memory=!db.prepare('PRAGMA database_list').all().some(row=>row.name==='main'&&row.file),directory=memory&&resolve(configured)===process.cwd()?join('test','tavern-memory-'+randomUUID()):configured,terms=new WorldbookTerms(db),connections=new TavernConnections(db,join(directory,'tavern-private'),options.allowLoopbackAi===true),library=new TavernLibrary(db,catalog,options.allowLoopbackAi===true,terms,connections),games=new GameSessions(catalog,join(directory,'game-state')),files=new Map<string,{source:string;url:string;filename:string;owner:string;expires:number}>();app.addHook('onReady',()=>connections.ready());app.addHook('onClose',()=>games.closeAll());
+export function registerSpecialRoutes(app:FastifyInstance,catalog:SourceCatalog,db:DatabaseSync,options:ContentRouteOptions&{dataDirectory?:string;daemon:WebDaemon}){
+ const configured=options.dataDirectory??process.env.DATA_DIR??'test/special-content',memory=!db.prepare('PRAGMA database_list').all().some(row=>row.name==='main'&&row.file),directory=memory&&resolve(configured)===process.cwd()?join('test','tavern-memory-'+randomUUID()):configured,terms=new WorldbookTerms(db),connections=new TavernConnections(db,join(directory,'tavern-private'),options.allowLoopbackAi===true),library=new TavernLibrary(db,catalog,options.allowLoopbackAi===true,terms,connections),games=new GameSessions(catalog,join(directory,'game-state')),files=new Map<string,GameFileTicket>();
+ const transfers=new GameTransfers(db,catalog,join(directory,'game-downloads'));
+ app.addHook('onReady',async()=>{await connections.ready();await transfers.recover();});
+ app.addHook('preClose',()=>transfers.close());app.addHook('onClose',()=>games.closeAll());
  const generations=new Map<string,Set<AbortController>>();app.addHook('preClose',async()=>{for(const controllers of generations.values())for(const controller of controllers)controller.abort();await games.closeAll();});
  const generationConnections=new Map<AbortController,string>(),plans=new Map<string,{owner:string;assetId:string;locale:string;content:string;markers:Record<string,string>;revision:number;expires:number}>(),translations=new Map<string,{text:string;expires:number}>(),digest=(text:string)=>createHash('sha256').update(text).digest('hex'),translationKey=(owner:string,assetId:string,locale:string,revision:number,content:string)=>JSON.stringify([owner,assetId,locale,revision,digest(content)]),translationEnabled=()=>JSON.parse(String(db.prepare("SELECT value_json FROM app_settings WHERE key='contentTranslationEnabled'").get()?.value_json??'false'))===true;
  const p=(r:FastifyRequest)=>contentObject(r.params),body=(r:FastifyRequest)=>contentObject(r.body??{}),sig=(r:FastifyRequest)=>options.signal?.(r),source=(r:FastifyRequest)=>contentText(p(r).source,100),work=(r:FastifyRequest)=>contentText(p(r).workId,512);
@@ -108,8 +113,76 @@ export function registerSpecialRoutes(app:FastifyInstance,catalog:SourceCatalog,
  app.post('/api/v1/tavern/assets/:assetId/translation-plan',async r=>{const input=body(r),owner=options.sessionId(r),assetId=contentText(p(r).assetId,128),locale=contentText(input.locale,32);if(!translationEnabled()||input.confirmed!==true)throw contentError('CONFIRM_REQUIRED',409);const entry=library.loreEntries(assetId,bookIds(input.bookIds)).find(row=>row.key===input.entryKey);if(!entry)throw contentError('NOT_FOUND',404);for(const [id,plan]of plans)if(plan.expires<Date.now())plans.delete(id);if(plans.size>=256)throw contentError('RATE_LIMITED',429);const protectedText=await terms.protect(locale,entry.content,sig(r)),planId=randomBytes(24).toString('base64url');plans.set(planId,{owner,assetId,locale,content:entry.content,markers:protectedText.markers,revision:protectedText.revision,expires:Date.now()+600000});return {planId,chunks:protectedText.chunks,original:entry.content};});
  app.post('/api/v1/tavern/assets/:assetId/translation-restore',async r=>{const input=body(r),id=contentText(input.planId,128),plan=plans.get(id),owner=options.sessionId(r),assetId=contentText(p(r).assetId,128);if(!translationEnabled()||input.confirmed!==true)throw contentError('CONFIRM_REQUIRED',409);if(!plan||plan.owner!==owner||plan.assetId!==assetId||plan.expires<Date.now())throw contentError('NOT_FOUND',404);if((terms.snapshot(plan.locale)?.revision??0)!==plan.revision)throw contentError('CONFLICT',409);const text=terms.restore(contentText(input.text,1000000,true),plan.markers);plans.delete(id);for(const [key,value]of translations)if(value.expires<Date.now())translations.delete(key);if(translations.size>=1000)throw contentError('RATE_LIMITED',429);translations.set(translationKey(owner,assetId,plan.locale,plan.revision,plan.content),{text,expires:Date.now()+900000});return {text,original:plan.content};});
  app.get('/api/v1/games/:source/:workId/resources',async r=>({...await catalog.gameResources(source(r),work(r),sig(r)),requestId:r.id}));
- app.post('/api/v1/games/:source/:workId/resolve',async r=>{const input=body(r);if(input.confirmed!==true)throw contentError('CONFIRM_REQUIRED',409);const result=await catalog.resolveGameResource(source(r),work(r),contentText(input.resourceId,512),contentText(input.channelId,512),sig(r));if(result.kind==='direct'){for(const [id,value]of files)if(value.expires<Date.now())files.delete(id);if(files.size>=1000)throw contentError('RATE_LIMITED',429);const token=randomBytes(32).toString('base64url');files.set(token,{source:source(r),url:String(result.url),filename:String(result.filename??'game-resource'),owner:options.sessionId(r),expires:Date.now()+60000});return {...result,url:undefined,downloadUrl:'/api/v1/game-files/'+token,requestId:r.id};}return {...result,requestId:r.id};});
- app.get('/api/v1/game-files/:token',async(r,reply)=>{const token=contentText(p(r).token,128),entry=files.get(token);if(!entry||entry.owner!==options.sessionId(r)||entry.expires<Date.now())throw contentError('NOT_FOUND',404);files.delete(token);const response=await catalog.fetchAsset(entry.source,entry.url,sig(r));if(!response.ok)throw contentError('HTTP',502);let bytes=0;const stream=response.body?.pipeThrough(new TransformStream<Uint8Array,Uint8Array>({transform(chunk,controller){bytes+=chunk.length;if(bytes>8*1024*1024*1024)throw contentError('RESOURCE_LIMIT',413);controller.enqueue(chunk);}}));reply.header('content-type','application/octet-stream').header('cache-control','private, no-store').header('content-disposition',"attachment; filename*=UTF-8''"+encodeURIComponent(entry.filename.replace(/[\r\n/\\]/g,'_')));return reply.send(stream);});
+ app.post('/api/v1/games/:source/:workId/resolve',async r=>{const input=body(r);if(input.confirmed!==true)throw contentError('CONFIRM_REQUIRED',409);const result=await catalog.resolveGameResource(source(r),work(r),contentText(input.resourceId,512),contentText(input.channelId,512),input.consent,sig(r));if(result.kind==='direct'){for(const [id,value]of files)if(value.expires<Date.now())files.delete(id);if(files.size>=1000)throw contentError('RATE_LIMITED',429);const token=randomBytes(32).toString('base64url');files.set(token,{source:source(r),work:work(r),resourceId:String(input.resourceId),channelId:String(input.channelId),extractionCode:result.extractionCode,archivePassword:result.archivePassword,busy:false,url:String(result.url),filename:String(result.filename??'game-resource'),owner:options.sessionId(r),expires:Date.now()+60000});return {...result,url:undefined,downloadUrl:'/api/v1/game-files/'+token,requestId:r.id};}return {...result,requestId:r.id};});
+ app.get('/api/v1/game-downloads',async()=>({items:await transfers.list()}));
+ app.post('/api/v1/game-files/:token/enqueue',async r=>{
+   const token=contentText(p(r).token,128),entry=files.get(token);
+   if (!entry || entry.owner!==options.sessionId(r) || entry.expires<=Date.now()) throw contentError('NOT_FOUND',404);
+   if (entry.busy) throw contentError('VERSION_CONFLICT',409);
+   const task=transfers.start(entry,contentText(body(r).title,512));
+   files.delete(token);
+   return task;
+ });
+ app.post('/api/v1/game-downloads/:id/cancel',async r=>{await transfers.cancel(contentText(p(r).id,64));return {cancelled:true};});
+ app.delete('/api/v1/game-downloads/:id',async r=>{transfers.remove(contentText(p(r).id,64));return {removed:true};});
+ app.get('/api/v1/game-download-files/:id',async(r,reply)=>{
+   const {file,filename,bytes}=await transfers.file(contentText(p(r).id,64));
+   reply.header('cache-control','private, no-store').header('content-length',bytes).type('application/octet-stream')
+     .header('content-disposition',"attachment; filename*=UTF-8''"+encodeURIComponent(filename).replace(/['()*]/g,c=>'%'+c.charCodeAt(0).toString(16)));
+   if (r.method==='HEAD'){await file.close();return reply.send();}
+   return reply.send(file.createReadStream());
+ });
+ app.get('/api/v1/game-files/:token',async (r,reply)=>{
+   const token=contentText(p(r).token,128),entry=files.get(token);
+   reply.header('cache-control','private, no-store');
+   const navigation=r.method==='GET' && r.headers.accept?.includes('text/html');
+   if(!entry || entry.owner!==options.sessionId(r)){
+     if(navigation)return reply.redirect('/game-download',303);
+     throw contentError('NOT_FOUND',404);
+   }
+   const recovery=(retry:boolean)=>{
+     const fields=new URLSearchParams({source:entry.source,work:entry.work});
+     if(retry)fields.set('ticket',token);
+     return reply.redirect('/game-download#'+fields.toString(),303);
+   };
+   if(entry.expires<=Date.now()){
+     files.delete(token);
+     if(navigation)return recovery(false);
+     throw contentError('NOT_FOUND',404);
+   }
+   if(r.method==='HEAD')return reply.code(204).send();
+   if(entry.busy){
+     if(navigation)return recovery(true);
+     throw contentError('VERSION_CONFLICT',409);
+   }
+   entry.busy=true;
+   try{
+     const response=await catalog.fetchAsset(entry.source,entry.url,sig(r));
+     if(!response.ok || !response.body){
+       await response.body?.cancel();
+       const stale=[401,403,404,410].includes(response.status);
+       if(stale)files.delete(token);
+       if(navigation){entry.busy=false;return recovery(!stale);}
+       throw contentError('HTTP',502);
+     }
+     let bytes=0;
+     const stream=response.body.pipeThrough(new TransformStream<Uint8Array,Uint8Array>({
+       transform(chunk,controller){
+         bytes+=chunk.length;
+         if(bytes>8*1024*1024*1024)throw contentError('RESOURCE_LIMIT',413);
+         controller.enqueue(chunk);
+       },
+     }));
+     reply.raw.once('finish',()=>files.delete(token));
+     reply.raw.once('close',()=>{entry.busy=false;});
+     reply.header('content-type','application/octet-stream').header('content-disposition',"attachment; filename*=UTF-8''"+encodeURIComponent(entry.filename.replace(/[\r\n/\\]/g,'_')));
+     return reply.send(stream);
+   }catch(error){
+     entry.busy=false;
+     if(navigation)return recovery(files.has(token));
+     throw error;
+   }
+ });
  app.post('/api/v1/games/:source/:workId/play',async r=>({...await games.open(source(r),work(r),options.sessionId(r),await catalog.onlineGame(source(r),work(r),options.sessionId(r),sig(r)),sig(r)),requestId:r.id}));
  app.get('/api/v1/game-sessions/:gameId/frame',async(r,reply)=>reply.type('image/jpeg').header('cache-control','private, no-store').send(await games.frame(contentText(p(r).gameId,128),options.sessionId(r))));
  app.get('/api/v1/game-sessions/:gameId/audio',async(r,reply)=>games.audio(contentText(p(r).gameId,128),options.sessionId(r),reply));
@@ -119,10 +192,9 @@ export function registerSpecialRoutes(app:FastifyInstance,catalog:SourceCatalog,
  app.post('/api/v1/game-sessions/:gameId/close',async r=>{await games.closeOwned(contentText(p(r).gameId,128),options.sessionId(r));return {closed:true};});
  app.get('/api/v1/tavern/assets',async()=>({items:library.list()}));
  app.get('/api/v1/tavern/assets/:assetId',async r=>library.get(contentText(p(r).assetId,128)));
- app.get('/api/v1/tavern/assets/:assetId/revisions',async r=>{
-  const assetId=contentText(p(r).assetId,128);
-  const rows=db.prepare('SELECT revision,updated_at,content_json FROM tavern_edits WHERE asset_id=? ORDER BY updated_at DESC,rowid DESC LIMIT 8').all(assetId);
-  return {items:rows.map(row=>({revision:row.revision,date:row.updated_at,data:JSON.parse(String(row.content_json))}))};
+ app.get('/api/v1/tavern/assets/:assetId/revisions',async (request,reply)=>{
+  const assetId=contentText(p(request).assetId,128);
+  return options.daemon.forward(request,reply,'tavern/assets/'+encodeURIComponent(assetId)+'/revisions');
  });
  app.post('/api/v1/tavern/assets/:assetId',async r=>{
   const input=body(r);

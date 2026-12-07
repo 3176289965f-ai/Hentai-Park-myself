@@ -4,6 +4,8 @@ import { dirname } from 'node:path';
 import { workCollectionResourceKey, subscriptionResourceKey, downloadTaskId } from '@hentai-park/domain-model';
 
 export const MIGRATION_VERSION = 16;
+// 原站移除的章节仍保留进度和文件，在线目录只列出当前可见条目。
+export const listedChapter = "COALESCE(json_extract(node_metadata_json, '$.absentFromDirectory'), 0) = 0";
 export const schemaSql = `
 CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS works (source TEXT NOT NULL, work_id TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, media_kind TEXT NOT NULL, category TEXT NOT NULL, source_category TEXT, summary TEXT, source_url TEXT NOT NULL, capability_json TEXT NOT NULL, source_version TEXT, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(source, work_id));
@@ -162,6 +164,23 @@ export class AppDatabase {
               (SELECT revision FROM tavern_edits WHERE asset_id=NEW.asset_id ORDER BY updated_at DESC,rowid DESC LIMIT 8);
           END;`);
         this.db.prepare('INSERT OR REPLACE INTO schema_migrations(version,applied_at) VALUES(?,?)').run(16,new Date().toISOString());
+      }
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS game_download_files(id TEXT PRIMARY KEY,filename TEXT NOT NULL,bytes INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS game_transfers(
+          id TEXT PRIMARY KEY, source TEXT NOT NULL, work TEXT NOT NULL, title TEXT NOT NULL, resource TEXT NOT NULL,
+          channel TEXT NOT NULL, filename TEXT NOT NULL, extraction_code TEXT NOT NULL, archive_password TEXT NOT NULL,
+          status TEXT NOT NULL CHECK(status IN ('running','completed','cancelled','failed')),
+          bytes INTEGER NOT NULL, created_at INTEGER NOT NULL, file_id TEXT,
+          UNIQUE(source,work,resource,channel)
+        );
+      `);
+      // Older clients read the same volume and select their known work fields.
+      if (!this.db.prepare("SELECT 1 FROM pragma_table_info('download_tasks') WHERE name='line_key'").get()) {
+        this.db.exec('ALTER TABLE download_tasks ADD COLUMN line_key TEXT');
+      }
+      if (!this.db.prepare("SELECT 1 FROM pragma_table_info('works') WHERE name='reader_mode'").get()) {
+        this.db.exec("ALTER TABLE works ADD COLUMN reader_mode TEXT CHECK(reader_mode IN ('vertical','leftToRight','rightToLeft'))");
       }
       this.db.exec(`PRAGMA user_version=${MIGRATION_VERSION}; COMMIT`);
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }

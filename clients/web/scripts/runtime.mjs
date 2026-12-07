@@ -6,8 +6,9 @@ import { resolve, join, relative, isAbsolute, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { prepareWebVolume } from '../apps/api/dist/web-volume.js';
 import { AppDatabase } from '../apps/api/dist/database.js';
-import { buildApp, DiagnosticsLogger } from '../apps/api/dist/index.js';
+import { buildApp, DiagnosticsLogger, diagnosticCode } from '../apps/api/dist/index.js';
 import { SourceCatalog } from '../apps/api/dist/catalog.js';
 import { SourceOperations, readSourcePackages } from '../apps/api/dist/source-operations.js';
 import {
@@ -64,6 +65,8 @@ export async function createRuntime(config = {}) {
 
   const data = resolve(config.dataDir ?? process.env.DATA_DIR ?? join(root, 'data'));
   const downloads = resolve(config.downloadDir ?? process.env.DOWNLOAD_DIR ?? join(data, 'downloads'));
+  const database = resolve(config.dbPath ?? process.env.WEB_DB_PATH ?? join(data, 'web.sqlite'));
+  await prepareWebVolume(data, database, downloads);
   for (const path of [
     data,
     downloads,
@@ -143,7 +146,7 @@ export async function createRuntime(config = {}) {
       browserState = 'unavailable';
     }
 
-    db = new AppDatabase(config.dbPath ?? process.env.WEB_DB_PATH ?? join(data, 'web.sqlite'));
+    db = new AppDatabase(database);
     db.pruneMaintenance();
     gcTimer = setInterval(() => {
       try {
@@ -235,7 +238,7 @@ export async function createRuntime(config = {}) {
       publishEvent: (event) => events.emit('domain-event', event),
       publishTelemetry: (telemetry) => events.emit('download-telemetry', telemetry),
       onError: (error) => {
-        const code = typeof error?.code === 'string' ? error.code : 'WORKER_ERROR';
+        const code = diagnosticCode(error?.code, 'WORKER_ERROR');
         lastWorkerError = { code, at: new Date().toISOString() };
         diagnosticsLogger.record({ level: 'warn', event: 'worker.error', code });
       },

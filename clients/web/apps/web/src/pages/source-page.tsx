@@ -945,13 +945,21 @@ export function SourcePage({
   const suppressFeed = !prefs.ready || (prefs.settings.dataSavingMode === 'super' && !loadRequested);
   useEffect(() => setLoadRequested(false), [source]);
 
-  const version = useServerVersion();
+  const [version, refreshSource] = useState(0);
+  useEffect(() => {
+    const invalidate = (event: Event) => {
+      const target = (event as CustomEvent<{ source?: string }>).detail?.source;
+      if (!target || target === source) refreshSource(value => value + 1);
+    };
+    window.addEventListener('hp:browse-invalidated', invalidate);
+    return () => window.removeEventListener('hp:browse-invalidated', invalidate);
+  }, [source]);
   const browseParams = new URLSearchParams(window.location.search);
   const browseLink = browseParams.get('link') ?? undefined;
   const browseCursor = browseParams.get('cursor') ?? undefined;
   const initialBrowseView = browseParams.get('view');
   const browseFeed = browseParams.get('feed') ?? undefined;
-  const state = useAsync(() => api.source(source), [source, version], undefined, { cacheKey: 'source:' + source });
+  const state = useAsync(() => api.source(source), [source], undefined, { cacheKey: 'source:' + source, refreshKey: version });
   const presets = (prefs.settings.rememberedFilters ?? {}) as Record<string,string>;
   const scope = JSON.stringify([source, browseFeed ?? state.data?.manifest?.defaultFeed ?? '']);
   const applied = browseLink || ['filters','from','to'].some(key => browseParams.has(key)) ? browseParams : new URLSearchParams(presets[scope]);
@@ -965,26 +973,21 @@ export function SourcePage({
   useBackDismissable(filterDrawerOpen, () => setFilterDrawerOpen(false));
 
   const isShortVideoList = state.data?.manifest?.category === 'shortvideo' && (initialBrowseView === 'list' || layoutOverride === 'list');
+  const sourceInfo = state.data;
+  const canLoadFeed = !suppressFeed && sourceInfo?.enabled === true && sourceInfo.installed !== false &&
+    (sourceInfo.manifest?.capabilities as Record<string, unknown> | undefined)?.feed === true &&
+    (sourceInfo.manifest?.category !== 'shortvideo' || isShortVideoList);
 
   const feed = useAsync(
     async (signal) => {
-      const sourceInfo = await api.source(source);
-      if (
-        suppressFeed ||
-        !sourceInfo.enabled ||
-        sourceInfo.installed === false ||
-        (sourceInfo.manifest?.capabilities as Record<string, unknown> | undefined)?.feed !== true
-      ) {
+      if (!canLoadFeed) {
         return { items: [] as ApiWork[], sections: [] as Array<{ key: string; title: string; items: ApiWork[] }>, page: { limit: 24, nextCursor: null } };
-      }
-      if (sourceInfo.manifest?.category === 'shortvideo' && !isShortVideoList) {
-        return { items: [] as ApiWork[], sections: [], page: { limit: 24, nextCursor: null } };
       }
       return api.works({ source, link: browseLink, feed: browseFeed, filters: browseFilters, cursor: browseCursor, limit: 24 }, signal);
     },
-    [suppressFeed, source, version, browseFeed, browseFilters, browseLink, browseCursor, isShortVideoList],
+    [canLoadFeed, source, browseFeed, browseFilters, browseLink, browseCursor],
     undefined,
-    { cacheKey: 'source-feed:' + JSON.stringify([source, suppressFeed, browseFeed, browseFilters, browseLink, browseCursor]) },
+    { cacheKey: 'source-feed:' + JSON.stringify([source, canLoadFeed, browseFeed, browseFilters, browseLink, browseCursor]), refreshKey: version },
   );
 
   const [extraItems, setExtraItems] = useState<ApiWork[]>([]);

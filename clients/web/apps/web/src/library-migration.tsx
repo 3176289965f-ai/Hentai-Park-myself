@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptiveSheet } from '@hentai-park/design-system';
 import { api, type ApiWork, type LibraryEntry, type Source } from './api.js';
 import { CoverImage } from './cover-image.js';
@@ -9,13 +9,13 @@ export function LibraryMigration({
   items,
   works,
   sources,
-  categories: _categories,
+  incognito,
   onComplete,
 }: {
   items: LibraryEntry[];
   works: ApiWork[];
   sources: Source[];
-  categories: Record<string, string>;
+  incognito: boolean;
   onComplete: (failed: LibraryEntry[]) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -31,9 +31,12 @@ export function LibraryMigration({
   const [copyProgress, setCopyProgress] = useState(true);
   const [removeOld, setRemoveOld] = useState(true);
   const [failed, setFailed] = useState<LibraryEntry[]>([]);
+  const searchGeneration = useRef(0);
 
   const current = items[index];
   const currentWork = works.find((work) => work.source === current?.source && work.workId === current?.workId);
+  const kind = currentWork?.mediaKind;
+  const canCopyProgress = !incognito && kind !== 'game';
   const targets = useMemo(
     () =>
       sources.filter(
@@ -41,24 +44,28 @@ export function LibraryMigration({
           item.enabled &&
           item.installed !== false &&
           item.source !== current?.source &&
+          (!kind || kind === 'unknown' || kind === 'mixed' || item.manifest?.type === kind) &&
           Boolean((item.manifest?.capabilities as Record<string, unknown> | undefined)?.search) &&
           Boolean((item.manifest?.capabilities as Record<string, unknown> | undefined)?.detail),
       ),
-    [sources, current?.source],
+    [sources, current?.source, kind],
   );
 
   useEffect(() => {
     if (open && current) {
       setKeyword(currentWork?.title ?? current.workId);
       setSource('__all__');
+      setLoading(false);
       setResults([]);
       setNotice('');
       setError('');
     }
+    return () => { searchGeneration.current += 1; };
   }, [open, index, current?.source, current?.workId]);
 
   const search = async () => {
     if (!keyword.trim() || !targets.length) return;
+    const generation = ++searchGeneration.current;
     setLoading(true);
     setError('');
     setResults([]);
@@ -66,8 +73,10 @@ export function LibraryMigration({
       if (source === '__all__') {
         const queue = [...targets];
         const gathered: ApiWork[] = [];
+        let completed = 0;
+        let lastError: unknown;
         const runWorker = async () => {
-          while (queue.length) {
+          while (queue.length && generation === searchGeneration.current) {
             const targetSrc = queue.shift()!;
             try {
               const res = await api.search({
@@ -77,16 +86,18 @@ export function LibraryMigration({
                 mediaKind: currentWork?.mediaKind,
                 limit: 8,
               });
-              if (res.items.length) {
+              completed += 1;
+              if (res.items.length && generation === searchGeneration.current) {
                 gathered.push(...res.items);
                 setResults([...gathered]);
               }
-            } catch {
-              /* Ignore individual source errors during fan-out */
+            } catch (reason) {
+              lastError = reason;
             }
           }
         };
         await Promise.all(Array.from({ length: Math.min(4, targets.length) }, () => runWorker()));
+        if (completed === 0 && lastError) throw lastError;
       } else {
         const value = await api.search({
           query: keyword.trim(),
@@ -95,12 +106,12 @@ export function LibraryMigration({
           mediaKind: currentWork?.mediaKind,
           limit: 20,
         });
-        setResults(value.items);
+        if (generation === searchGeneration.current) setResults(value.items);
       }
     } catch (reason) {
-      setError(errorMessage(reason));
+      if (generation === searchGeneration.current) setError(errorMessage(reason));
     } finally {
-      setLoading(false);
+      if (generation === searchGeneration.current) setLoading(false);
     }
   };
 
@@ -116,7 +127,7 @@ export function LibraryMigration({
         toSource: target.source,
         toWorkId: target.workId,
         categories: copyCategories,
-        progress: copyProgress,
+        progress: canCopyProgress && copyProgress,
         removeOld,
       });
       setFailed((value) => value.filter((item) => item !== current));
@@ -186,7 +197,13 @@ export function LibraryMigration({
         <div className="form-row">
           <label>
             {t('目标站点')}
-            <select value={source} disabled={busy} onChange={(event) => setSource(event.target.value)}>
+            <select value={source} disabled={busy} onChange={(event) => {
+              searchGeneration.current += 1;
+              setSource(event.target.value);
+              setResults([]);
+              setError('');
+              setLoading(false);
+            }}>
               <option value="__all__">{t('全部可用站点（并发检索）')}</option>
               {targets.map((item) => (
                 <option key={item.source} value={item.source}>
@@ -225,7 +242,7 @@ export function LibraryMigration({
             {t('复制分类')}
           </label>
           <label>
-            <input type="checkbox" checked={copyProgress} onChange={(event) => setCopyProgress(event.target.checked)} />
+            <input type="checkbox" disabled={!canCopyProgress} checked={canCopyProgress && copyProgress} onChange={(event) => setCopyProgress(event.target.checked)} />
             {t('复制阅读与播放进度')}
           </label>
           <label>

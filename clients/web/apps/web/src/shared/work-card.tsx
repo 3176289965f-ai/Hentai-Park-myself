@@ -1,15 +1,18 @@
-import { useContext, useState } from 'react';
-import { AdaptiveSheet, showToast } from '@hentai-park/design-system';
+import { useContext, useRef, useState } from 'react';
+import { AdaptiveSheet } from '@hentai-park/design-system';
 import { workIdentityKey } from '@hentai-park/domain-model';
-import { api, type ApiWork } from '../api.js';
-import { CategoryNames, SourceNames, hrefFor, navigateClick } from '../app/app-context.js';
+import type { ApiWork } from '../api.js';
+import { CategoryCatalog, SourceNames, hrefFor, navigateClick } from '../app/app-context.js';
 import { mediaLabels } from '../browse-ui.js';
+import { FavoriteButton } from './favorite-button.js';
 import { CategoryEditor } from '../collection-controls.js';
 import { CoverImage } from '../cover-image.js';
 import { t } from '../i18n.js';
 import { TranslatedTag } from '../language-tools.js';
 import { useBackDismissable, useSharedState } from '../native.js';
 import { PreferenceSettingsContext } from '../preferences.js';
+import { DiscoveryTitle } from '../discovery-translation.js';
+import { HistoryCardActions } from './history-card-actions.js';
 
 function formatCompactMeta(work: ApiWork): string {
   const parts: string[] = [];
@@ -44,26 +47,18 @@ export function WorkCard({
   const prefs = useContext(PreferenceSettingsContext);
   const href = hrefFor(work);
   const shared = useSharedState();
-  const categoryNames = useContext(CategoryNames);
+  const categoryNames = useContext(CategoryCatalog).names;
   const sourceNames = useContext(SourceNames);
   const identity = workIdentityKey({ source: work.source, id: work.workId });
   const collection = shared.collections[identity];
   const categories = collection?.categoryIds ?? [];
-  const favorite = collection?.favorite === true;
-  const [favoriteBusy, setFavoriteBusy] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
-  useBackDismissable(sheetOpen, () => setSheetOpen(false));
-
-  const toggleFavorite = async () => {
-    if (favoriteBusy) return;
-    setFavoriteBusy(true);
-    try {
-      await api.setLibrary({ source: work.source, workId: work.workId, favorite: !favorite });
-      showToast(!favorite ? t('已加入收藏') : t('已取消收藏'), 'success');
-    } finally {
-      setFavoriteBusy(false);
-    }
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const closeMenu = () => {
+    setSheetOpen(false);
+    requestAnimationFrame(() => menuButton.current?.focus({ preventScroll: true }));
   };
+  useBackDismissable(sheetOpen, closeMenu);
 
   const isLive = work.category === 'live';
   const coverAspect =
@@ -96,7 +91,7 @@ export function WorkCard({
         (!work.coverAuthorization ? ' without-cover' : '')
       }
       onContextMenu={(e) => {
-        if (!compact && !e.shiftKey) {
+        if (!sheetOpen && !e.shiftKey) {
           e.preventDefault();
           setSheetOpen(true);
         }
@@ -153,26 +148,26 @@ export function WorkCard({
             {scrimMeta ? <span>{scrimMeta}</span> : null}
           </div>
         </a>
-        {!compact ? (
-          <button
-            type="button"
-            className="browse-card-menu-btn"
-            aria-label={t('更多操作') + ' · ' + work.title}
-            onClick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              setSheetOpen(true);
-            }}
-          >
-            ⋯
-          </button>
-        ) : null}
+        <button
+          ref={menuButton}
+          type="button"
+          className="browse-card-menu-btn"
+          aria-haspopup="dialog"
+          aria-label={t('更多操作') + ' · ' + work.title}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setSheetOpen(true);
+          }}
+        >
+          ⋯
+        </button>
       </div>
 
       <div className="browse-card-body work-meta">
         <h3 className="browse-card-title">
           <a title={work.title} href={actionHref} onClick={(event) => navigateClick(event, navigate, actionHref)}>
-            {work.title}
+            <DiscoveryTitle text={work.title} />
           </a>
         </h3>
         {subtitleLine ? <p className="browse-card-subtitle">{subtitleLine}</p> : null}
@@ -199,7 +194,7 @@ export function WorkCard({
           open={sheetOpen}
           title={work.title}
           closeLabel={t('关闭')}
-          onClose={() => setSheetOpen(false)}
+          onClose={closeMenu}
         >
           <p className="muted" style={{ marginTop: 0 }}>
             {sourceNames[work.source] ?? work.source}
@@ -226,17 +221,9 @@ export function WorkCard({
               {t('打开作品')}
             </a>
             {!work.capabilities.metadataOnly ? (
-              <button
-                type="button"
-                className="secondary-link"
-                aria-pressed={favorite}
-                disabled={favoriteBusy || !shared.collectionsReady}
-                onClick={() => void toggleFavorite()}
-              >
-                {favorite ? t('已收藏') : t('收藏作品')}
-              </button>
+              <FavoriteButton key={identity} work={work} className="secondary-link" navigate={navigate} />
             ) : null}
-            {!work.capabilities.metadataOnly ? (
+            {!work.capabilities.metadataOnly && !compact ? (
               <a
                 className="chip"
                 href={href + '#chapter-downloads'}
@@ -254,9 +241,10 @@ export function WorkCard({
               </a>
             ) : null}
           </div>
-          {!work.capabilities.metadataOnly ? (
+          {!work.capabilities.metadataOnly && (!compact || collection?.favorite) ? (
             <CategoryEditor source={work.source} workId={work.workId} title={work.title} />
           ) : null}
+          {compact ? <HistoryCardActions work={work} /> : null}
         </AdaptiveSheet>
       ) : null}
     </article>

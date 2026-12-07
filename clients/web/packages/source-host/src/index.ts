@@ -1906,6 +1906,24 @@ export class SourceHost {
     await this.dispose(source);
   }
 
+  async clearSiteCookies(source: string) {
+    if (!this.registry.get(source)) throw new HostError('CONFIG', 'source not registered');
+    await this.dispose(source);
+    const action = this.mutation.then(() => this.withSourceExecution(source, {}, async () => {
+      const state = await this.privateState(source);
+      const previous = state.jar;
+      state.jar = new CookieJar();
+      try {
+        await this.persistState(source);
+      } catch (error) {
+        state.jar = previous;
+        throw error;
+      }
+    }));
+    this.mutation = action.catch(() => {});
+    return action;
+  }
+
   async browserCookies(source: string) {
     const record = this.registry.get(source);
     if (!record?.enabled) throw new HostError('CONFIG', 'source disabled');

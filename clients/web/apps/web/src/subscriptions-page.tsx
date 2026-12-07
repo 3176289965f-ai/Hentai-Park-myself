@@ -1,11 +1,17 @@
 import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
 import { EmptyState, StatusMessage, confirmAction } from '@hentai-park/design-system';
 import { allPages, api, type Source, type Subscription } from './api.js';
-import { SubscriptionUpdates } from './data-controls.js';
+import { SubscriptionEventDestination, SubscriptionUpdates } from './data-controls.js';
 import { t } from './i18n.js';
 import { PageHeader, StateView, errorMessage, useAsync, useServerVersion } from './page-ui.js';
 
-export function SubscriptionsPage({ navigate }: { navigate: (href: string) => void }) {
+export function SubscriptionsPage({ navigate }: { navigate: (href: string, replace?: boolean) => void }) {
+  const event = new URLSearchParams(location.search).get('open');
+  if (event) return <SubscriptionEventDestination id={event} navigate={navigate} />;
+  return <SubscriptionList navigate={navigate} />;
+}
+
+function SubscriptionList({ navigate }: { navigate: (href: string) => void }) {
   const version = useServerVersion();
   const state = useAsync(() => api.subscriptions({ limit: 200 }), [version], undefined, { cacheKey: 'subscriptions' });
   const sourceState = useAsync(() => allPages(api.sources), [version], undefined, { cacheKey: 'source-catalog' });
