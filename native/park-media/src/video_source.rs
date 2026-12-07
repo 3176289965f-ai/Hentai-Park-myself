@@ -1,9 +1,60 @@
-use crate::Error;
+use crate::{
+    hls::{parse, MediaList, Playlist, MANIFEST_LIMIT},
+    Error,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use std::{collections::HashMap, sync::Arc};
+
 use http::{HeaderMap, HeaderName, HeaderValue};
 use park_net::public_https;
 use serde_json::Value;
 use url::Url;
 
+pub(crate) struct PreparedPlaylist {
+    pub url: Url,
+    pub playlist: MediaList,
+    pub keys: HashMap<Url, [u8; 16]>,
+}
+impl PreparedPlaylist {
+    fn from_plugin(url: &Url, data: &Value) -> Result<Self, Error> {
+        let text = data["manifest"].as_str().ok_or(Error::Unavailable)?;
+        if text.len() > MANIFEST_LIMIT {
+            return Err(Error::Limit);
+        }
+        let Playlist::Media(list) = parse(text.as_bytes(), url, false)? else {
+            return Err(Error::Unavailable);
+        };
+        let supplied = data["keys"].as_object().ok_or(Error::Unavailable)?;
+        if supplied.len() > 32 {
+            return Err(Error::Limit);
+        }
+        let mut keys = HashMap::new();
+        for (address, encoded) in supplied {
+            let address = Url::parse(address).map_err(|_| Error::Unavailable)?;
+            if !public_https(&address)
+                || address == *url
+                || !list
+                    .initialization
+                    .iter()
+                    .chain(&list.segments)
+                    .any(|s| s.encryption.as_ref().is_some_and(|key| key.url == address))
+            {
+                return Err(Error::Unavailable);
+            }
+            let text = encoded
+                .as_str()
+                .filter(|s| s.len() == 24)
+                .ok_or(Error::Unavailable)?;
+            let bytes = STANDARD.decode(text).map_err(|_| Error::Unavailable)?;
+            keys.insert(address, bytes.try_into().map_err(|_| Error::Unavailable)?);
+        }
+        Ok(Self {
+            url: url.clone(),
+            playlist: list,
+            keys,
+        })
+    }
+}
 #[derive(Clone)]
 pub struct VideoSource {
     pub(crate) url: Url,
@@ -11,6 +62,7 @@ pub struct VideoSource {
     pub(crate) domains: Vec<String>,
     pub(crate) session_scope: bool,
     pub label: String,
+    pub(crate) prepared: Option<Arc<PreparedPlaylist>>,
     pub preferred: bool,
     pub hls: bool,
     pub quality: u32,
@@ -150,6 +202,11 @@ impl VideoSource {
             selection_format.to_ascii_lowercase()
         };
         Ok(Self {
+            prepared: match value.get("hls").filter(|v| !v.is_null()) {
+                Some(data) if hls => Some(Arc::new(PreparedPlaylist::from_plugin(&url, data)?)),
+                Some(_) => return Err(Error::Unavailable),
+                None => None,
+            },
             header_origin: url.origin(),
             hls,
             audio: None,

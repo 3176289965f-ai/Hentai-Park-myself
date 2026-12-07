@@ -40,6 +40,8 @@ public sealed class ParkHttpService : IDisposable
 
     public Func<string, Uri, IReadOnlyList<string>, CancellationToken, Task<ParkHttpResponse?>>? BrowserFallbackHandler { get; set; }
 
+    internal Func<string, Dictionary<string,string>>? SiteRequestHeaders { get; set; }
+
     public ParkHttpService(SourceCookieStore cookies)
     {
         _cookies = cookies;
@@ -166,6 +168,9 @@ public sealed class ParkHttpService : IDisposable
         var currentBody = initialBody;
         var currentContentType = initialContentType;
         var crossedOrigin = false;
+        var siteHeaders = initialUri.Scheme == "https" && initialUri.IsDefaultPort &&
+            PublicAddressValidator.HostInDomains(initialUri.Host, declaredDomains)
+            ? SiteRequestHeaders?.Invoke(partition) : null;
 
         HttpMessageInvoker? oneShotInvoker = null;
         try
@@ -197,11 +202,25 @@ public sealed class ParkHttpService : IDisposable
                         req.Headers.TryAddWithoutValidation("Cookie", cookieHdr);
                 }
 
+                if (!crossedOrigin && siteHeaders is not null)
+                    foreach (var (name, value) in siteHeaders)
+                    {
+                        if (name.StartsWith("Content-", StringComparison.OrdinalIgnoreCase)) continue;
+                        req.Headers.Remove(name);
+                        req.Headers.TryAddWithoutValidation(name, value);
+                    }
+
                 if (currentBody is not null)
                 {
                     var content = new ByteArrayContent(currentBody);
                     if (!string.IsNullOrEmpty(currentContentType))
                         content.Headers.ContentType = MediaTypeHeaderValue.Parse(currentContentType);
+                    if (!crossedOrigin && siteHeaders is not null)
+                        foreach (var (name, value) in siteHeaders.Where(p => p.Key.StartsWith("Content-", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            content.Headers.Remove(name);
+                            content.Headers.TryAddWithoutValidation(name, value);
+                        }
                     req.Content = content;
                 }
 

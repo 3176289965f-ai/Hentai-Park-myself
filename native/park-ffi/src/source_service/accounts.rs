@@ -25,10 +25,37 @@ pub struct SiteCookie {
 }
 #[uniffi::export]
 impl SiteDocumentSession {
+    pub fn user_agent(&self)->Option<String> {self.0.user_agent()}
     pub fn active(&self)->bool {self.0.active()}
     pub fn allows(&self,address:String)->bool {url::Url::parse(&address).is_ok_and(|u|self.0.allowed(&u))}
     pub fn for_webview(&self)->Result<Vec<SiteCookie>> {
         Ok(self.0.seed().map_err(|_|SourceFailure::Unavailable)?.into_iter().map(|(address,header)|SiteCookie{address,header}).collect())
+    }
+    pub fn active(&self) -> bool {
+        self.0.active()
+    }
+    pub fn allows(&self, address: String) -> bool {
+        url::Url::parse(&address).is_ok_and(|u| self.0.allowed(&u))
+    }
+    pub fn for_webview(&self) -> Result<Vec<SiteCookie>> {
+        Ok(self
+            .0
+            .seed()
+            .map_err(|_| SourceFailure::Unavailable)?
+            .into_iter()
+            .map(|(address, header)| SiteCookie { address, header })
+            .collect())
+    }
+    pub fn finish_verification(
+        &self,
+        address: String,
+        cookies: Vec<String>,
+        user_agent: String,
+    ) -> Result<()> {
+        let url = url::Url::parse(&address).map_err(|_| SourceFailure::Unsupported)?;
+        self.0
+            .finish_verification(&url, &cookies, &user_agent)
+            .map_err(|_| SourceFailure::Unavailable)
     }
     pub fn finish_login(&self,address:String,cookies:Vec<String>)->Result<()> {
         let url=url::Url::parse(&address).map_err(|_|SourceFailure::Unsupported)?;

@@ -163,6 +163,8 @@ return { browser: {
 
 ### تعريف الخيارات
 
+يحتفظ العميل بالمفاتيح `siteUserAgent` و`siteRequestHeaders` و`siteCookieImport`. لا تصرّح الإضافات بهذه الإعدادات ولا يمكنها قراءتها عبر `this.config`.
+
 تستخدم `feeds[].options` و`searchFilters` و`settings` الصيغة نفسها:
 
 ```js

@@ -161,6 +161,8 @@ Las fuentes que permiten acceso anónimo pero requieren iniciar sesión para las
 
 ### Opciones
 
+El cliente reserva `siteUserAgent`, `siteRequestHeaders` y `siteCookieImport`. Los complementos no declaran estos ajustes ni pueden leerlos mediante `this.config`.
+
 `feeds[].options`, `searchFilters` y `settings` comparten formato:
 
 ```js

@@ -2,6 +2,7 @@ import ParkCore
 import SwiftUI
 import WebKit
 
+private enum VerificationState: Error { case pending }
 private enum VisitResult: Error { case dismissed, reviewed }
 func siteMessage(_ error: Error) -> String {
   switch error {
@@ -81,10 +82,84 @@ extension View {
   }
 }
 
+/// Cookie 只在本次用户确认窗口与核心授权的原站之间同步。
+@MainActor final class VerificationWindow: ObservableObject {
+  private let read: ManualRead
+  private var session: SiteDocumentSession?
+  private weak var view: WKWebView?
+
+  init(_ read: ManualRead) { self.read = read }
+
+  func prepare(_ view: WKWebView) async throws {
+    self.view = view
+    guard read.canReadAgain() else { return }
+    let grant = try read.session(request: Request())
+    view.customUserAgent = grant.userAgent()
+    for row in try grant.forWebview() {
+      guard let url = URL(string: row.address) else { throw SiteReadError.malformed }
+      for cookie in HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": row.header], for: url) {
+        await view.configuration.websiteDataStore.httpCookieStore.setCookie(cookie)
+      }
+    }
+    session = grant
+  }
+
+  func close() {
+    view = nil
+    session = nil
+  }
+
+  func commit() async throws {
+    guard let view, !view.isLoading, let url = view.url, let session,
+          session.allows(address: url.absoluteString), let host = url.host?.lowercased()
+    else { throw SiteReadError.malformed }
+    let jar = view.configuration.websiteDataStore.httpCookieStore
+    var rows = [String]()
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.timeZone = TimeZone(secondsFromGMT: 0)
+    formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+    let challenge = try await view.evaluateJavaScript(
+      #"!!document.querySelector('form#challenge-form, #cf-challenge-running') || !!window._cf_chl_opt"#)
+    if challenge as? Bool == true { throw VerificationState.pending }
+    let cookies: [HTTPCookie] = await withCheckedContinuation { done in
+      jar.getAllCookies { done.resume(returning: $0) }
+    }
+    for cookie in cookies {
+      let domain = cookie.domain.lowercased()
+      guard domain == host || domain == "." + host else { continue }
+      let path = url.path.isEmpty ? "/" : url.path
+      guard path == cookie.path || path.hasPrefix(cookie.path.hasSuffix("/") ? cookie.path : cookie.path + "/") else { continue }
+      var fields = ["\(cookie.name)=\(cookie.value)", "Path=" + cookie.path]
+      if domain.hasPrefix(".") { fields.append("Domain=" + domain) }
+      if cookie.isSecure { fields.append("Secure") }
+      if cookie.isHTTPOnly { fields.append("HttpOnly") }
+      if let expires = cookie.expiresDate { fields.append("Expires=" + formatter.string(from: expires)) }
+      if let sameSite = cookie.properties?[HTTPCookiePropertyKey(rawValue: "SameSite")] as? String {
+        fields.append("SameSite=" + sameSite)
+      }
+      rows.append(fields.joined(separator: "; "))
+    }
+    let userAgent = try await view.evaluateJavaScript("navigator.userAgent", in: nil, in: .defaultClient)
+    guard let userAgent = userAgent as? String, self.view === view, !view.isLoading, view.url == url, read.canReadAgain()
+    else { throw SiteReadError.malformed }
+    try session.finishVerification(address: url.absoluteString, cookies: rows, userAgent: userAgent)
+  }
+}
+
 @MainActor private struct SiteVisit: View {
   let visit: SitePrompt.Visit
   let tr: (String) -> String
   let finish: (Bool, Bool) -> Void
+  @StateObject private var window: VerificationWindow
+  @State private var committing = false
+  @State private var message: String?
+  init(visit: SitePrompt.Visit, tr: @escaping (String) -> String, finish: @escaping (Bool, Bool) -> Void) {
+    self.visit = visit
+    self.tr = tr
+    self.finish = finish
+    _window = StateObject(wrappedValue: VerificationWindow(visit.read))
+  }
   @State private var opened = false
   @State private var ready = false
   @State private var failed = false
@@ -93,10 +168,20 @@ extension View {
       if let url = URL(string: visit.read.url()), let host = url.host {
         Text(host).font(.headline)
         if opened {
-          IsolatedSitePage(policy: .confirmation(url), ready: $ready, failed: $failed)
+          IsolatedSitePage(policy: .verification(url), verification: window, ready: $ready, failed: $failed)
           if failed { Text(tr("站点加载失败，请重试")) }
+          if let message { Text(tr(message)) }
           let replay = visit.read.canReadAgain()
-          Button(tr(replay ? "重新读取原内容" : "完成")) { finish(replay, true) }.disabled(!ready || failed)
+          Button(tr(replay ? "重新读取原内容" : "完成")) {
+            guard replay else { finish(false, true); return }
+            committing = true
+            Task {
+              defer { committing = false }
+              do { try await window.commit(); finish(true, true) }
+              catch VerificationState.pending { message = "站点验证暂未完成" }
+              catch { message = "站点加载失败，请重试" }
+            }
+          }.disabled(!ready || failed || committing)
         } else {
           Button(tr("打开原站")) { opened = true }
         }

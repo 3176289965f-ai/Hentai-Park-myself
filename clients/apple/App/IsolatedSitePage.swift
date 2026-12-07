@@ -11,12 +11,13 @@ import WebKit
 @MainActor struct IsolatedSitePage: PlatformWebView {
   let policy: SitePagePolicy
   var originalSite: String? = nil
+  var verification: VerificationWindow? = nil
   var controls: GamePageControls? = nil
   var suspended = false
   @Binding var ready: Bool
   @Binding var failed: Bool
   func makeCoordinator() -> Delegate {
-    Delegate(policy: policy, originalSite: originalSite, controls: controls) { loaded, error in
+    Delegate(policy: policy, originalSite: originalSite, controls: controls, verification: verification) { loaded, error in
       ready = loaded
       failed = error
     }
@@ -43,6 +44,7 @@ import WebKit
     let policy: SitePagePolicy
     let originalSite: String?
     let controls: GamePageControls?
+    let verification: VerificationWindow?
     let state: (Bool, Bool) -> Void
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
       UUID().uuidString, isDirectory: true)
@@ -54,8 +56,9 @@ import WebKit
       if value { controls?.releaseKeys() }
       view.setAllMediaPlaybackSuspended(value, completionHandler: nil)
     }
-    init(policy: SitePagePolicy, originalSite: String?, controls: GamePageControls?, state: @escaping (Bool, Bool) -> Void)
+    init(policy: SitePagePolicy, originalSite: String?, controls: GamePageControls?, verification: VerificationWindow?, state: @escaping (Bool, Bool) -> Void)
     {
+      self.verification = verification
       self.originalSite = originalSite
       self.policy = policy
       self.controls = controls
@@ -115,11 +118,14 @@ import WebKit
         }
         guard active else { return }
         view.configuration.userContentController.add(compiled)
+        try await verification?.prepare(view)
+        guard active else { return }
         view.load(URLRequest(url: url))
       } catch { if active { state(false, true) } }
     }
     func close(_ view: WKWebView) {
       active = false
+      verification?.close()
       controls?.detach(view)
       view.navigationDelegate = nil
       view.stopLoading()
@@ -152,7 +158,8 @@ import WebKit
         (response.response as? HTTPURLResponse).map { !(200..<400).contains($0.statusCode) } ?? true
       let permit =
         policy.permits(response.response.url, subframe: !response.isForMainFrame)
-        && !bad && response.canShowMIMEType
+        && (!bad || verification != nil && (response.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "cf-mitigated") == "challenge")
+        && response.canShowMIMEType
       if !permit && response.isForMainFrame { state(false, true) }
       decisionHandler(permit ? .allow : .cancel)
     }

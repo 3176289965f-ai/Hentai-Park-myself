@@ -161,6 +161,8 @@ return { browser: {
 
 ### Параметры
 
+Ключи `siteUserAgent`, `siteRequestHeaders` и `siteCookieImport` зарезервированы клиентом. Плагины не объявляют эти параметры сайта и не могут читать их через `this.config`.
+
 `feeds[].options`, `searchFilters` и `settings` используют один формат:
 
 ```js

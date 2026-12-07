@@ -57,6 +57,8 @@ public sealed partial class SourceManager
     {
         _js = js;
         _http = http;
+        _http.SiteRequestHeaders = key => _sourceSettings.TryGetValue(key, out var settings)
+            ? SiteRequests.Headers(settings) : new Dictionary<string, string>();
         _cookies = cookies;
     }
 
@@ -832,7 +834,22 @@ public sealed partial class SourceManager
                 p.Key == "managedAccount" && probe.Manifest.RawManifest["account"]?["managedAccount"]?.GetValue<bool>() == true ||
                 !probe.Manifest.Settings.Any(option => option.Key == p.Key)))
             throw new SourceError("CONFIG", "站点脚本已更改，请重新打开资源");
-        await SaveSourceFieldsAsync(source.Key, (JsonObject)changes.DeepClone(), null, updateCache: true);
+        var settings = PluginSettings(source.Key);
+        foreach (var (key, value) in changes) settings[key] = value?.DeepClone();
+        SiteRequests.Headers(settings);
+        if (changes["siteCookieImport"] is JsonValue raw && raw.GetValue<string>() is { Length: > 0 } cookie)
+        {
+            var origins = new[] { probe.Manifest.Homepage, probe.Manifest.RawManifest["media"]?["origin"]?.GetValue<string>() };
+            var homepage = origins.Select(raw => Uri.TryCreate(raw, UriKind.Absolute, out var uri) ? uri : null)
+                .FirstOrDefault(uri => uri?.Scheme == "https" && uri.IsDefaultPort && uri.UserInfo.Length == 0 &&
+                    PublicAddressValidator.HostInDomains(uri.Host, probe.Manifest.Domains))
+                ?? throw new SourceError("CONFIG", "站点设置无效");
+            var values = SiteRequests.Cookies(cookie);
+            await _cookies.ImportCookiesAsync(source.Key, homepage, values);
+        }
+        var saved = (JsonObject)changes.DeepClone();
+        saved.Remove("siteCookieImport");
+        if (saved.Count > 0) await SaveSourceFieldsAsync(source.Key, saved, null, updateCache: true);
     }
 
     private void UpdateSettingsCache(string key, JsonObject changes)
@@ -939,9 +956,12 @@ public sealed partial class SourceManager
                 throw new SourceError("CONFIG", "站点脚本已更改，请重新打开资源");
             code = Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF');
         }
+        var pluginOptions = PluginSettings(rec.Key);
+        pluginOptions.Remove("siteRequestHeaders");
+        pluginOptions.Remove("siteUserAgent");
         var state = new JsonObject
         {
-            ["settings"] = _sourceSettings.TryGetValue(rec.Key, out var cfg) ? cfg.DeepClone() : new JsonObject(),
+            ["settings"] = pluginOptions,
             ["data"] = _sourceStore.TryGetValue(rec.Key, out var st) ? st.DeepClone() : new JsonObject(),
         };
 

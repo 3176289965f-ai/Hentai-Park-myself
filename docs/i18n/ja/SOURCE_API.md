@@ -161,6 +161,8 @@ return { browser: {
 
 ### オプション定義
 
+`siteUserAgent`、`siteRequestHeaders`、`siteCookieImport` はクライアントの予約キーです。プラグインがこれらのサイト設定を宣言する必要はなく、`this.config` から読み取ることもできません。
+
 `feeds[].options`、`searchFilters`、`settings` は同じ形式です。
 
 ```js

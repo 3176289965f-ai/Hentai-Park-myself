@@ -110,8 +110,16 @@ impl HlsClient {
             })
     }
     async fn playlist(&self, url: &Url, live: bool, token: &CancellationToken) -> Result<Playlist> {
-        let (base, body) = self.bytes(url, MANIFEST_LIMIT, token).await?;
-        let parsed = parse(&body, &base, live)?;
+        if token.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let parsed = if let Some(prepared) = self.grant.prepared.as_ref().filter(|p| &p.url == url)
+        {
+            Playlist::Media(prepared.playlist.clone())
+        } else {
+            let (base, body) = self.bytes(url, MANIFEST_LIMIT, token).await?;
+            parse(&body, &base, live)?
+        };
         let ok = match &parsed {
             Playlist::Master(variants) => variants.iter().all(|v| {
                 self.authorized(&v.url) && v.audio.as_ref().is_none_or(|a| self.authorized(a))
@@ -186,7 +194,13 @@ impl HlsClient {
                 .map_err(|_| Error::Storage)?
                 .get(&enc.url)
                 .copied();
-            let key = if let Some(value) = hit {
+            let prepared = self
+                .grant
+                .prepared
+                .as_ref()
+                .and_then(|p| p.keys.get(&enc.url))
+                .copied();
+            let key = if let Some(value) = prepared.or(hit) {
                 value
             } else {
                 let (_, data) = self.bytes(&enc.url, 16, token).await?;
@@ -265,9 +279,16 @@ impl HlsClient {
         for _ in 0..2 {
             let mut refresh = playlist.clone();
             let counter = self.refresh.fetch_add(1, Ordering::Relaxed) % 3;
-            refresh
-                .query_pairs_mut()
-                .append_pair("__park_refresh", &counter.to_string());
+            if self
+                .grant
+                .prepared
+                .as_ref()
+                .is_none_or(|p| &p.url != playlist)
+            {
+                refresh
+                    .query_pairs_mut()
+                    .append_pair("__park_refresh", &counter.to_string());
+            }
             let list = match self.media(&refresh, false, token).await {
                 Ok(v) => v,
                 Err(Error::Unavailable) => continue,

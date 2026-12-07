@@ -59,7 +59,13 @@ impl SourceCatalog {
         if !current || !park_net::public_https(address) {
             return Err(Error::Config);
         }
-        Ok(self.sessions.partition(key, Purpose::Source)?.site_window(vec![host.into()], true)?)
+        let state = crate::SourceState::open(&self.root, key)?;
+        let headers = crate::native_host::site_headers(&state.snapshot()["settings"])?;
+        Ok(self
+            .sessions
+            .partition(key, Purpose::Source)?
+            .with_request_headers(headers)
+            .site_window(vec![host.into()], true)?)
     }
 
     pub fn clear_site_cookies(&self, key: &str, browser: &dyn RecoveryBrowser, call: Invocation) -> Result<(), Error> {

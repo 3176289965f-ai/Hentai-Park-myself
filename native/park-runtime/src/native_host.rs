@@ -6,6 +6,59 @@ use serde_json::{json, Value};
 use std::{cell::RefCell, collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 use url::Url;
 
+pub(crate) fn site_headers(settings: &Value) -> Result<HeaderMap, Error> {
+    let mut headers = HeaderMap::new();
+    let raw = settings["siteRequestHeaders"].as_str().unwrap_or("").trim();
+    if !raw.is_empty() {
+        if raw.len() > 16384 {
+            return Err(Error::Config);
+        }
+        let values: BTreeMap<String, String> =
+            serde_json::from_str(raw).map_err(|_| Error::Config)?;
+        if values.len() > 32 {
+            return Err(Error::Config);
+        }
+        for (name, value) in values {
+            let key = HeaderName::from_bytes(name.as_bytes()).map_err(|_| Error::Config)?;
+            if matches!(
+                key.as_str(),
+                "cookie"
+                    | "set-cookie"
+                    | "host"
+                    | "connection"
+                    | "content-length"
+                    | "transfer-encoding"
+                    | "upgrade"
+                    | "te"
+                    | "trailer"
+                    | "user-agent"
+                    | "accept-encoding"
+            ) || key.as_str().starts_with("proxy-")
+                || key.as_str().starts_with("sec-")
+                || headers.contains_key(&key)
+                || value.bytes().any(|b| !(32..127).contains(&b))
+            {
+                return Err(Error::Config);
+            }
+            headers.insert(
+                key,
+                HeaderValue::from_str(&value).map_err(|_| Error::Config)?,
+            );
+        }
+    }
+    let ua = settings["siteUserAgent"].as_str().unwrap_or("");
+    if ua.len() > 1024 || ua.bytes().any(|b| !(32..127).contains(&b)) {
+        return Err(Error::Config);
+    }
+    if !ua.trim().is_empty() {
+        headers.insert(
+            http::header::USER_AGENT,
+            HeaderValue::from_str(ua.trim()).map_err(|_| Error::Config)?,
+        );
+    }
+    Ok(headers)
+}
+
 impl From<park_net::Error> for Error {
     fn from(value: park_net::Error) -> Self {
         match value {
@@ -65,7 +118,9 @@ impl NativeHost {
         browser: Option<Arc<dyn BrowserTransport>>,
     ) -> Result<Self, Error> {
         let state = SourceState::open(root, owner)?;
-        let session = sessions.partition(owner, Purpose::Source)?;
+        let session = sessions
+            .partition(owner, Purpose::Source)?
+            .with_request_headers(site_headers(&state.snapshot()["settings"])?);
         let checkpoint = park_storage::recovery::checkpoint(root).map_err(|_| Error::Storage)?;
         let stamp = match generation {
             Some(id) => Some(json!([checkpoint, id]).to_string()),
@@ -88,7 +143,13 @@ impl NativeHost {
         })
     }
     pub fn snapshot(&self) -> Value {
-        self.state.borrow().snapshot().clone()
+        let mut snapshot = self.state.borrow().snapshot().clone();
+        if let Some(settings) = snapshot["settings"].as_object_mut() {
+            settings.remove("siteRequestHeaders");
+            settings.remove("siteUserAgent");
+            settings.remove("siteCookieImport");
+        }
+        snapshot
     }
 
     fn request(&self, args: Value, call: &Invocation) -> Result<Value, Error> {

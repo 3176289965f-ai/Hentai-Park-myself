@@ -1596,6 +1596,7 @@ dependencies = [
  "aes",
  "async-stream",
  "axum",
+ "base64 0.22.1",
  "broadcast-common",
  "cbc",
  "flate2",

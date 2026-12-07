@@ -5,8 +5,47 @@ import { hostAllowed } from './transport-policy.js';
 export interface PrivateStateOptions { includeAccounts?: boolean; includeCookies?: boolean; }
 const invalid = (message: string, code = 'CONFIG') => Object.assign(new Error(message), { code, retryable: false });
 
+export function siteRequestHeaders(settings: Record<string, unknown>): Record<string, string> {
+  const raw = settings.siteRequestHeaders ?? '';
+  const ua = settings.siteUserAgent ?? '';
+  if (typeof raw !== 'string' || raw.length > 16384 || typeof ua !== 'string' ||
+      ua.length > 1024 || /[^\x20-\x7e]/.test(ua)) throw invalid('invalid site request settings');
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw.trim() || '{}'); } catch { throw invalid('invalid site headers'); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || Object.keys(parsed).length > 32) throw invalid('invalid site headers');
+  const result: Record<string, string> = Object.create(null);
+  for (const [name, value] of Object.entries(parsed)) {
+    const key = name.toLowerCase();
+    if (!/^[!#$%&'*+.^_\x60|~0-9a-z-]+$/.test(key) || /^(?:proxy-|sec-)/.test(key) || key in result ||
+        ['cookie','set-cookie','host','connection','content-length','transfer-encoding','upgrade','te','trailer','user-agent','accept-encoding'].includes(key) ||
+        typeof value !== 'string' || /[^\x20-\x7e]/.test(value)) throw invalid('invalid site headers');
+    result[key] = value;
+  }
+  if (ua.trim()) result['user-agent'] = ua.trim();
+  return result;
+}
+
+export function importCookieHeader(manifest: PluginManifest, jar: CookieJar, text: unknown): CookieJar {
+  if (typeof text !== 'string' || text.length > 16384 || /[\x00-\x1f\x7f]/.test(text)) throw invalid('invalid Cookie header');
+  const address = [manifest.homepage, manifest.media?.origin]
+    .filter((raw): raw is string => typeof raw === 'string' && URL.canParse(raw))
+    .map(raw => new URL(raw))
+    .find(url => url.protocol === 'https:' && !url.username && !url.password && !url.port && hostAllowed(url.hostname, manifest.domains));
+  if (!address) throw invalid('invalid cookie origin');
+  const next = CookieJar.deserializeSync(jar.serializeSync()!);
+  const names = new Set<string>();
+  for (const pair of text.trim().replace(/^cookie:/i,'').split(';')) {
+    const match = /^([!#$%&'*+.^_\x60|~0-9a-zA-Z-]+)=([\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*)$/.exec(pair.trim());
+    if (!match || names.has(match[1]!) || names.size >= 128) throw invalid('invalid Cookie header');
+    names.add(match[1]!);
+    next.setCookieSync(match[1] + '=' + match[2] + '; Secure; Path=/',address.href);
+  }
+  return next;
+}
+
 export function validateSourceSettings(manifest: PluginManifest, value: unknown): asserts value is Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length > 128) throw invalid('invalid private settings');
+  siteRequestHeaders(value as Record<string, unknown>);
   for (const [key, selected] of Object.entries(value)) {
     const declaration = manifest.settings?.find(item => item.key === key);
     if (!declaration) throw invalid('unknown source setting');

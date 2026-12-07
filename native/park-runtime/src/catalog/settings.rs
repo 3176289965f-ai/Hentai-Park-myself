@@ -45,7 +45,30 @@ impl SourceCatalog {
             if !valid {
                 return Err(Error::Config);
             }
-            state.set_option(name, value, &call)?;
+            match name {
+                "siteCookieImport" => {
+                    let text = value.as_str().ok_or(Error::Config)?;
+                    let domains = park_storage::cookies::declared_domains(&manifest);
+                    let target = [&manifest["homepage"], &manifest["media"]["origin"]]
+                        .into_iter()
+                        .filter_map(|value| url::Url::parse(value.as_str()?).ok())
+                        .find(|url| {
+                            park_net::public_https(url)
+                                && park_net::authorize(url, &domains).is_ok()
+                        })
+                        .ok_or(Error::Config)?;
+                    self.sessions
+                        .partition(key, park_net::Purpose::Source)?
+                        .import_cookie_header(&target, &domains, text)?;
+                }
+                "siteUserAgent" | "siteRequestHeaders" => {
+                    let mut settings = state.snapshot()["settings"].clone();
+                    settings[name] = value.clone();
+                    crate::native_host::site_headers(&settings)?;
+                    state.set_option(name, value, &call)?;
+                }
+                _ => state.set_option(name, value, &call)?,
+            }
         }
         let settings = &state.snapshot()["settings"];
         let mut values = Map::new();

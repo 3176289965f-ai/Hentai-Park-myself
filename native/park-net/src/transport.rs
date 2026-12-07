@@ -249,6 +249,7 @@ impl Transport {
         read: Option<&crate::ReadScope>,
     ) -> Result<WireResponse, Error> {
         let original = request.url.origin();
+        let mut original_chain = true;
         if scope == HostScope::PublicResource
             && (!matches!(request.method, Method::GET | Method::HEAD)
                 || request.body.is_some()
@@ -335,6 +336,14 @@ impl Transport {
                 .uri(&url[Position::BeforePath..Position::AfterQuery]);
             let headers = builder.headers_mut().ok_or(Error::Blocked)?;
             headers.clone_from(&request.headers);
+            if original_chain && declared && public_https(url) && scope == HostScope::PluginHttp {
+                headers.extend(session.request_headers.clone());
+                if !headers.contains_key(header::USER_AGENT) {
+                    if let Some(agent) = session.verified_agent(url)? {
+                        headers.insert(header::USER_AGENT, agent);
+                    }
+                }
+            }
             let authority = &url[Position::BeforeHost..Position::AfterPort];
             headers.insert(header::HOST, authority.parse().map_err(|_| Error::Blocked)?);
             if !external_read && !headers.contains_key(header::COOKIE) {
@@ -365,6 +374,7 @@ impl Transport {
                     let next = url
                         .join(location.to_str().map_err(|_| Error::Blocked)?)
                         .map_err(|_| Error::Blocked)?;
+                    original_chain &= url.origin() == next.origin();
                     redirect(
                         url,
                         &next,

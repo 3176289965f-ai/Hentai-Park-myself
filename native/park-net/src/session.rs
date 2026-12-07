@@ -23,6 +23,7 @@ impl Purpose {
 
 struct Partition {
     checkpoint: Option<String>,
+    verified_agents: HashMap<url::Origin, http::HeaderValue>,
     jar: CookieStore,
     generation: CancellationToken,
     directory: Option<PathBuf>,
@@ -49,6 +50,14 @@ pub struct SiteWindow {
     snapshot: Mutex<CookieStore>,
 }
 impl SiteWindow {
+    pub fn user_agent(&self) -> Option<String> {
+        self.session
+            .request_headers
+            .get(http::header::USER_AGENT)?
+            .to_str()
+            .ok()
+            .map(str::to_owned)
+    }
     pub fn active(&self) -> bool { !self.epoch.is_cancelled() }
     pub fn allowed(&self, url: &Url) -> bool {
         let mut url=url.clone();
@@ -77,6 +86,26 @@ impl SiteWindow {
         Ok(rows)
     }
     pub fn finish_login(&self, url:&Url, cookies:&[String]) -> Result<(),Error> {
+        self.finish(url, cookies, None)
+    }
+
+    pub fn finish_verification(
+        &self,
+        url: &Url,
+        cookies: &[String],
+        user_agent: &str,
+    ) -> Result<(), Error> {
+        if user_agent.is_empty()
+            || user_agent.len() > 1024
+            || !user_agent.bytes().all(|b| (32..127).contains(&b))
+        {
+            return Err(Error::Blocked);
+        }
+        let ua = http::HeaderValue::from_str(user_agent).map_err(|_| Error::Blocked)?;
+        self.finish(url, cookies, Some(ua))
+    }
+
+    fn finish(&self, url: &Url, cookies: &[String], agent: Option<http::HeaderValue>) -> Result<(),Error> {
         if !self.login || !self.allowed(url) || cookies.len()>1024 {return Err(Error::Blocked);}
         let mut snapshot=self.snapshot.lock().map_err(|_|Error::Storage)?;
         let mut state=self.session.lock()?;
@@ -100,6 +129,7 @@ impl SiteWindow {
         // 当前地址可见的旧条目才可删除；另一网络请求已改动的条目不能被旧窗口覆盖。
         for old in snapshot.matches(url).into_iter().chain(incoming.matches(url)) {
             let domain=String::from(&old.domain);
+            if !Url::parse(&format!("https://{domain}/")).is_ok_and(|u|self.allowed(&u)) {continue;}
             let path=old.path.as_ref();
             let name=old.name();
             if snapshot.get(&domain,path,name)!=state.jar.get(&domain,path,name) {return Err(Error::Cancelled);}
@@ -112,6 +142,9 @@ impl SiteWindow {
             seen.insert(updated.clone(),url).map_err(|_|Error::Blocked)?;
         }
         state.commit(next)?;
+        if let Some(agent) = agent {
+            state.verified_agents.insert(url.origin(), agent);
+        }
         *snapshot=seen;
         Ok(())
     }
@@ -121,6 +154,7 @@ impl SiteWindow {
 pub struct Session {
     part: Arc<Mutex<Partition>>,
     pub(crate) purpose: Purpose,
+    pub(crate) request_headers: HeaderMap,
 }
 impl Session {
     pub fn site_window(&self, domains: Vec<String>, login: bool) -> Result<SiteWindow,Error> {
@@ -128,6 +162,57 @@ impl Session {
         let state=self.lock()?;
         Ok(SiteWindow {session:self.clone(),domains,epoch:state.generation.clone(),login,snapshot:Mutex::new(state.jar.clone())})
     }
+    pub(crate) fn verified_agent(&self, url: &Url) -> Result<Option<http::HeaderValue>, Error> {
+        Ok(self.lock()?.verified_agents.get(&url.origin()).cloned())
+    }
+    pub fn with_request_headers(mut self, headers: HeaderMap) -> Self {
+        self.request_headers = headers;
+        self
+    }
+
+    /// 用户粘贴的是 Cookie 请求头。只合并当前 HTTPS 主机的根路径条目。
+    pub fn import_cookie_header(
+        &self,
+        url: &Url,
+        domains: &[String],
+        text: &str,
+    ) -> Result<(), Error> {
+        crate::authorize(url, domains)?;
+        if !self.purpose.credentials()
+            || !crate::public_https(url)
+            || text.len() > 16384
+            || text.chars().any(char::is_control)
+        {
+            return Err(Error::Blocked);
+        }
+        let mut state = self.lock()?;
+        let mut next = state.jar.clone();
+        let mut names = std::collections::HashSet::new();
+        let text = text.trim();
+        let text = text
+            .get(..7)
+            .filter(|p| p.eq_ignore_ascii_case("cookie:"))
+            .map_or(text, |_| &text[7..]);
+        for pair in text.split(';') {
+            let (name, value) = pair.trim().split_once('=').ok_or(Error::Blocked)?;
+            if http::HeaderName::from_bytes(name.as_bytes()).is_err()
+                || !names.insert(name)
+                || names.len() > 128
+                || value
+                    .bytes()
+                    .any(|b| !(0x21..=0x7e).contains(&b) || matches!(b, b'"' | b',' | b'\\'))
+            {
+                return Err(Error::Blocked);
+            }
+            let cookie = cookie::Cookie::build((name.to_owned(), value.to_owned()))
+                .secure(true)
+                .path("/")
+                .build();
+            next.insert_raw(&cookie, url).map_err(|_| Error::Blocked)?;
+        }
+        state.commit(next)
+    }
+
     pub fn purpose(&self) -> Purpose {
         self.purpose
     }
@@ -185,12 +270,14 @@ impl Session {
 
     pub fn clear(&self) -> Result<(), Error> {
         let mut state = self.lock()?;
+        state.verified_agents.clear();
         state.generation.cancel();
         state.generation = CancellationToken::new();
         state.commit(CookieStore::default())
     }
     pub fn invalidate(&self) -> Result<(), Error> {
         let mut state = self.part.lock().map_err(|_| Error::Storage)?;
+        state.verified_agents.clear();
         state.generation.cancel();
         state.generation = CancellationToken::new();
         state.reload = state.directory.is_some();
@@ -199,6 +286,7 @@ impl Session {
     pub fn restored(&self, checkpoint: Option<String>) -> Result<(), Error> {
         let mut state = self.lock()?;
         if state.checkpoint != checkpoint {
+            state.verified_agents.clear();
             state.generation.cancel();
             state.generation = CancellationToken::new();
             state.reload = true;
@@ -278,6 +366,7 @@ impl Session {
             return Err(Error::Blocked);
         }
         let mut state = self.lock()?;
+        state.verified_agents.remove(&url.origin());
         state.generation.cancel();
         state.generation = CancellationToken::new();
         let keep = state
@@ -388,7 +477,9 @@ impl Sessions {
             None => CookieStore::default(),
         };
         let session = Session {
+            request_headers: HeaderMap::new(),
             part: Arc::new(Mutex::new(Partition {
+                verified_agents: HashMap::new(),
                 checkpoint: None,
                 jar,
                 generation: CancellationToken::new(),

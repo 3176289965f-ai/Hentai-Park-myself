@@ -241,7 +241,7 @@ impl SourceService {
         let (manifest, response, digest) = self.catalog.invoke_identified(&source, method, &args,
             plugins::budget(&request).with_read_scope(trace.clone()), None)?;
         if response["ok"] == false && matches!(response["error"]["code"].as_str(),
-            Some("CONFIRM_REQUIRED" | "VERIFICATION_REQUIRED")) {
+            Some("CONFIRM_REQUIRED" | "VERIFICATION_REQUIRED" | "CLOUDFLARE")) {
             if let Some(page) = manual_read::confirmation_page(&manifest, &response["error"]["url"]) {
                 let scope = trace.replay(&page).map(Arc::new);
                 return Ok(BrowseResult { content: None, confirmation: Some(Arc::new(ManualRead {

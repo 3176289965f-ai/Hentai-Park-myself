@@ -161,6 +161,8 @@ return { browser: {
 
 ### 選項定義
 
+站點設定中的 `siteUserAgent`、`siteRequestHeaders` 和 `siteCookieImport` 由用戶端保留。外掛無需宣告這些欄位，也無法透過 `this.config` 讀取它們。
+
 `feeds[].options`、`searchFilters`、`settings` 使用同一種格式：
 
 ```js

@@ -195,6 +195,8 @@ return { browser: {
 
 ### 选项定义
 
+站点设置中的 `siteUserAgent`、`siteRequestHeaders` 和 `siteCookieImport` 由客户端保留。插件无需声明这些字段，也不能通过 `this.config` 读取它们。
+
 `feeds[].options`、`searchFilters`、`settings` 使用同一种格式：
 
 ```js

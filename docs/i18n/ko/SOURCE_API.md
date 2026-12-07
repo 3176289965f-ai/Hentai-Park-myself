@@ -161,6 +161,8 @@ return { browser: {
 
 ### 옵션 정의
 
+`siteUserAgent`, `siteRequestHeaders`, `siteCookieImport`는 클라이언트의 예약 키입니다. 플러그인은 이 사이트 설정을 선언하지 않으며 `this.config`로 값을 읽을 수 없습니다.
+
 `feeds[].options`, `searchFilters`, `settings`는 같은 형식을 씁니다.
 
 ```js

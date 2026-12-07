@@ -9,10 +9,41 @@ const fail = (code: string, statusCode = 400) => Object.assign(new Error(code), 
 export class SourceOperations {
   private readonly active = new Map<string, Promise<Row>>();
   private readonly filterCache = new Map<string, { expires:number;items:Array<{value:string|number|boolean;label:string;color?:string}> }>();
-  constructor(readonly host: SourceHost, readonly browser: BrowserWorker, readonly packages: SourcePackage[], private readonly packageDirectory: string) {for(const item of packages){const installed=host.registry.get(item.source);if(installed?.sha256===item.sha256)installed.manifest=structuredClone(item.manifest);}}
+  constructor(readonly host: SourceHost, readonly browser: BrowserWorker, readonly packages: SourcePackage[], private readonly packageDirectory: string) {
+    for (const item of packages) {
+      const installed = host.registry.get(item.source);
+      if (installed?.sha256 === item.sha256) installed.manifest = structuredClone(item.manifest);
+    }
+    // 当前运行时给每个插件声明同样的网络选项。已有个人插件也从本版目录取得这些声明。
+    const networkKeys = new Set(['siteUserAgent', 'siteRequestHeaders', 'siteCookieImport']);
+    const common = packages[0]?.manifest.settings?.filter(option => networkKeys.has(option.key)) ?? [];
+    for (const record of host.registry.list()) {
+      if (common.length && !record.manifest.settings?.some(option => option.key === 'siteCookieImport')) {
+        record.manifest.settings = [...(record.manifest.settings ?? []).filter(option => !networkKeys.has(option.key)), ...structuredClone(common)];
+      }
+    }
+  }
   available() { const values=this.packages.map((value,defaultOrder)=>{const installed=this.host.registry.get(value.source);return {source:value.source,defaultOrder,manifest:installed?.manifest??value.manifest,installed:Boolean(installed),enabled:installed?.enabled??false,version:installed?.version,availableVersion:value.version,candidate:{manifest:value.manifest,version:value.version,sha256:value.sha256,permissions:permissionChanges(installed?.manifest,value.manifest)}};});for(const installed of this.host.registry.list())if(!values.some(value=>value.source===installed.source))values.push({source:installed.source,defaultOrder:Number.MAX_SAFE_INTEGER,manifest:installed.manifest,installed:true,enabled:installed.enabled,version:installed.version,availableVersion:installed.version,candidate:{manifest:installed.manifest,version:installed.version,sha256:installed.sha256??'',permissions:permissionChanges(installed.manifest,installed.manifest)}});return values; }
-  settings(source:string){return this.host.getSettings(source);}
-  async updateSettings(source:string,body:Row){if(Object.keys(body).some(key=>!['settings','version','requestKey'].includes(key))||!body.settings||typeof body.settings!=='object'||Array.isArray(body.settings)||!Number.isSafeInteger(body.version))throw fail('BAD_REQUEST');const current=await this.host.getSettings(source);if(this.host.registry.get(source)?.manifest.account?.managedAccount===true&&(body.settings as Row).managedAccount!==current.settings.managedAccount)throw fail('CONFIRM_REQUIRED',409);return this.host.updateSettings(source,body.settings as Row,body.version as number);}
+  private visibleSettings(result: Awaited<ReturnType<SourceHost['getSettings']>>) {
+    const { siteRequestHeaders, ...settings } = result.settings;
+    return { ...result, settings, hasRequestHeaders: Boolean(siteRequestHeaders) };
+  }
+  async settings(source: string) {
+    return this.visibleSettings(await this.host.getSettings(source));
+  }
+  async updateSettings(source: string, body: Row) {
+    if (Object.keys(body).some(key => !['settings', 'version', 'requestKey'].includes(key)) ||
+        !body.settings || typeof body.settings !== 'object' || Array.isArray(body.settings) ||
+        !Number.isSafeInteger(body.version)) throw fail('BAD_REQUEST');
+    const current = await this.host.getSettings(source);
+    const settings = { ...(body.settings as Row) };
+    if (this.host.registry.get(source)?.manifest.account?.managedAccount === true &&
+        settings.managedAccount !== current.settings.managedAccount) throw fail('CONFIRM_REQUIRED', 409);
+    if (!('siteRequestHeaders' in settings) && current.settings.siteRequestHeaders !== undefined) {
+      settings.siteRequestHeaders = current.settings.siteRequestHeaders;
+    }
+    return this.visibleSettings(await this.host.updateSettings(source, settings, body.version as number));
+  }
   async accountStatus(source:string,signal?:AbortSignal){return {account:await this.host.account(source,'status',{}, {signal})};}
   async filterOptions(source:string,body:Row,signal?:AbortSignal){
     const record=this.host.registry.get(source);if(!record?.enabled)throw fail('CONFIG',409);

@@ -120,6 +120,22 @@ public sealed class SourceCookieStore
         await PersistPartitionAsync(partition, snapshot, CancellationToken.None).ConfigureAwait(false);
     });
 
+    public Task ImportCookiesAsync(string partition, Uri uri, IReadOnlyDictionary<string,string> values) =>
+        _edits.RunAsync(async () =>
+        {
+            var host = uri.IdnHost.ToLowerInvariant();
+            List<StoredCookie> next;
+            lock (_sync)
+            {
+                next = _partitions.TryGetValue(partition, out var current) ? current.ToList() : [];
+            }
+            next.RemoveAll(cookie => cookie.Domain == host && cookie.Path == "/" && values.ContainsKey(cookie.Name));
+            next.AddRange(values.Select(pair => new StoredCookie(pair.Key,pair.Value,host,"/",true,false,null,true)));
+            next = PruneExpired(next);
+            await PersistPartitionAsync(partition,next,CancellationToken.None).ConfigureAwait(false);
+            lock (_sync) _partitions[partition] = next;
+        });
+
     public Task CaptureSetCookieHeadersAsync(string partition, Uri uri, IEnumerable<string> setCookieHeaders, CancellationToken ct = default) => _edits.RunAsync(async () =>
     {
         ct.ThrowIfCancellationRequested();

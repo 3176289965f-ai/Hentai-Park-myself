@@ -24,6 +24,7 @@ import { challengePage, firewallPage, responseChallenge } from './challenge.js';
 import { unwrapHlsResource } from './hls-envelope.js';
 import { decodeImage } from './image.js';
 import { validatePrivateState, validateSourceSettings, type PrivateStateOptions } from './private-state.js';
+import { siteRequestHeaders, importCookieHeader } from './private-state.js';
 import { configureHttpProxy, connectPinnedTunnel, hasHttpProxy, pinnedProxyAgent } from './proxy.js';
 import { requestPinnedStream } from './stream.js';
 import { hostAllowed, mediaRequestHeaders, redirectRequest, REDIRECT_STATUSES } from './transport-policy.js';
@@ -475,6 +476,7 @@ export class NetworkBroker {
     private readonly jar?: CookieJar,
     private readonly persistCookies?: () => Promise<void>,
     private readonly maxResponseBytes = 32 * 1024 * 1024,
+    private readonly siteHeaders: Record<string, string> = {},
   ) {}
 
   async request(req: NetworkRequest): Promise<NetworkResponse> {
@@ -559,14 +561,20 @@ export class NetworkBroker {
         if (cookie) req = { ...req, headers: { ...req.headers, cookie } };
       }
 
+      const outgoing = { ...req };
+      if (siteCredentials && sourceTarget && target.protocol === 'https:' && !target.port && Object.keys(this.siteHeaders).length) {
+        const headers = new Headers(req.headers);
+        for (const [key,value] of Object.entries(this.siteHeaders)) headers.set(key,value);
+        outgoing.headers = Object.fromEntries(headers.entries());
+      }
       const response =
         this.fetchImpl === fetch
-          ? await pinnedRequest(target, req, addresses, this.maxResponseBytes).catch((error) => {
+          ? await pinnedRequest(target, outgoing, addresses, this.maxResponseBytes).catch((error) => {
               throw req.signal?.aborted ? runnerError(toAbortError(req.signal)) : error;
             })
           : await this.fetchImpl(target, {
               method: req.method ?? 'GET',
-              headers: req.headers,
+              headers: outgoing.headers,
               body: req.bodyBase64 ? Buffer.from(req.bodyBase64, 'base64') : req.body,
               redirect: 'manual',
               signal: req.signal,
@@ -899,6 +907,11 @@ export interface SourceHostOptions {
   browserExecutor?: SourceBrowserExecutor;
 }
 
+function pluginSettings(settings: Record<string, unknown>) {
+  const { siteRequestHeaders, siteUserAgent, siteCookieImport, ...plugin } = settings;
+  return plugin;
+}
+
 interface PrivateSourceState {
   jar: CookieJar;
   data: unknown;
@@ -1004,6 +1017,7 @@ export class SourceHost {
             dns.lookup,
             state.jar,
             () => this.persistState(manifest.key),
+            undefined, siteRequestHeaders(state.settings),
           ).request(request);
           const code = responseChallenge(
             {
@@ -1466,7 +1480,7 @@ export class SourceHost {
       try {
         const result = await entry.client.request(
           'invoke',
-          { method, params, expectedManifest: m, stateSnapshot: { data: state.data, settings: state.settings } },
+          { method, params, expectedManifest: m, stateSnapshot: { data: state.data, settings: pluginSettings(state.settings) } },
           options.timeoutMs,
           signal,
         );
@@ -1986,7 +2000,7 @@ export class SourceHost {
       try {
         return await entry.client.request(
           'reverseSearchResult',
-          { page, expectedManifest: record.manifest, stateSnapshot: { data: state.data, settings: state.settings } },
+          { page, expectedManifest: record.manifest, stateSnapshot: { data: state.data, settings: pluginSettings(state.settings) } },
           options.timeoutMs,
           signal,
         );
@@ -2075,7 +2089,7 @@ export class SourceHost {
               ...(input.keyword === undefined ? {} : { keyword: input.keyword }),
             },
             expectedManifest: manifest,
-            stateSnapshot: { data: state.data, settings: state.settings },
+            stateSnapshot: { data: state.data, settings: pluginSettings(state.settings) },
           },
           options.timeoutMs,
           signal,
@@ -2119,9 +2133,14 @@ export class SourceHost {
         throw new HostError('CONFIG', 'source settings version conflict', { reason: 'SETTINGS_CONFLICT' });
       }
       await this.dispose(source);
+      const saved = structuredClone(settings);
+      const cookie = saved.siteCookieImport;
+      delete saved.siteCookieImport;
+      // Cookie 和设置在同一次持久化中生效。未填写导入框时保留现有分区。
       const next = {
         ...current,
-        settings: structuredClone(settings),
+        jar: cookie ? importCookieHeader(record.manifest,current.jar,cookie) : current.jar,
+        settings: saved,
         settingsVersion: current.settingsVersion + 1,
         settingsUpdatedAt: isDeepStrictEqual(current.settings, settings) ? current.settingsUpdatedAt : new Date().toISOString(),
       };
@@ -2214,7 +2233,7 @@ export class SourceHost {
         if (operation !== 'logout' && methods.status) {
           result = (await client.request(
             'account',
-            { operation: 'status', values: {}, stateSnapshot: { data: state.data, settings: state.settings }, expectedManifest: r.manifest },
+            { operation: 'status', values: {}, stateSnapshot: { data: state.data, settings: pluginSettings(state.settings) }, expectedManifest: r.manifest },
             options.timeoutMs,
             options.signal,
           )) as Record<string, unknown>;
@@ -2229,7 +2248,7 @@ export class SourceHost {
       } else {
         result = (await client.request(
           'account',
-          { operation, values, stateSnapshot: { data: state.data, settings: state.settings }, expectedManifest: r.manifest },
+          { operation, values, stateSnapshot: { data: state.data, settings: pluginSettings(state.settings) }, expectedManifest: r.manifest },
           options.timeoutMs,
           options.signal,
         )) as Record<string, unknown>;
