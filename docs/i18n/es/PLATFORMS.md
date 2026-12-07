@@ -1,10 +1,32 @@
 # Plataformas e instalación
 
-**Para el uso diario, recomendamos la aplicación para teléfonos Android.** Solo en teléfonos Android se han probado en dispositivos reales las funciones, la interfaz y la experiencia de uso. En Windows e iOS aún faltan algunas funciones de Android.
+HentaiPark nació como una aplicación exclusiva para teléfonos Android. **La versión para teléfonos Android sigue siendo la única que recomiendo para el uso diario.** Es la única cuya interfaz y manejo he probado y afinado en dispositivos reales. La versión para tabletas Android y todos los demás clientes siguen en fase de prototipo.
 
-## Android
+<a id="android"></a>
 
-Android 7.0+. Elige el APK para tu dispositivo. La mayoría de los teléfonos y tabletas Android usan `arm64-v8a`.
+## Teléfonos Android
+
+El APK requiere Android 7.0 o posterior. En la mayoría de los teléfonos corresponde `arm64-v8a`.
+
+## Tabletas Android
+
+Se usan los mismos APK que en los teléfonos. Elige el de la arquitectura de tu dispositivo. La interfaz y los controles de la tableta siguen en pruebas.
+
+<a id="ios"></a>
+
+## iPhone
+
+Se necesita iOS 15 o posterior. Firma el IPA antes de instalarlo; los archivos `unsigned` requieren una nueva firma. La instalación depende del perfil de aprovisionamiento. Al actualizar, conserva el identificador del paquete y la identidad de firma para mantener el acceso a los datos y al llavero. No se pueden instalar actualizaciones desde la aplicación.
+
+iOS puede suspender descargas, grabaciones y traducciones en segundo plano. Mantén la aplicación abierta durante tareas largas. El sistema programa las comprobaciones de suscripciones y puede detenerlas si fuerzas el cierre. El HLS sin conexión conserva la lista y los segmentos. Los juegos HTML requieren iOS 17 para aislar las partidas. Flash no es compatible y los marcos de otro origen pueden no recibir las teclas virtuales. El bloqueo oculta la vista previa del selector de aplicaciones. No hay bloqueo general de capturas, cambio de página con las teclas de volumen ni selección manual de la frecuencia de refresco. Algunas verificaciones no se pueden completar en iOS; la reproducción y las descargas dependen de los formatos admitidos.
+
+## iPad
+
+En iPadOS 15 o posterior se puede probar el mismo IPA que en iPhone. Consulta el [apartado de iPhone](#ios) para la firma y las limitaciones de las tareas en segundo plano y los formatos multimedia.
+
+## macOS
+
+El cliente nativo de macOS sigue en fase de prototipo. La versión publicada no incluye instalador para macOS.
 
 ## Windows
 
@@ -12,10 +34,4 @@ En Windows, elige el instalador o el ZIP portátil para x64 o ARM64 según tu di
 
 ## Web
 
-La versión web es una demo. Por ahora no la recomendamos como cliente principal de uso diario. Puedes [alojarla en tu servidor](../../../clients/web/DEPLOYMENT.md) para una persona. El acceso remoto requiere HTTPS y una credencial de la instancia. Los clientes no se sincronizan automáticamente. Web admite JSON y `.parkbak`. Las secciones compartidas de .parkbak incluyen colecciones, historial, progreso, notas, suscripciones, recursos y conversaciones de la taberna, ajustes comunes y sesiones opcionales. Consulta los elementos omitidos en el informe. Comprueba los favoritos y el progreso tras la importación y guarda por separado los archivos descargados.
-
-## iOS
-
-Se necesita iOS 15 o posterior. Firma el IPA antes de instalarlo; los archivos `unsigned` requieren una nueva firma. La instalación depende del perfil de aprovisionamiento. Al actualizar, conserva el identificador del paquete y la identidad de firma para mantener el acceso a los datos y al llavero. No se pueden instalar actualizaciones desde la aplicación.
-
-iOS puede suspender descargas, grabaciones y traducciones en segundo plano. Mantén la aplicación abierta durante tareas largas. El sistema programa las comprobaciones de suscripciones y puede detenerlas si fuerzas el cierre. El HLS sin conexión conserva la lista y los segmentos. Los juegos HTML requieren iOS 17 para aislar las partidas. Flash no es compatible y los marcos de otro origen pueden no recibir las teclas virtuales. El bloqueo oculta la vista previa del selector de aplicaciones. No hay bloqueo general de capturas, cambio de página con las teclas de volumen ni selección manual de la frecuencia de refresco. Algunas verificaciones no se pueden completar en iOS; la reproducción y las descargas dependen de los formatos admitidos.
+Puedes [alojarla en tu servidor](../../../clients/web/DEPLOYMENT.md) para una persona. El acceso remoto requiere HTTPS y una credencial de la instancia. Los clientes no se sincronizan automáticamente. Web admite JSON y `.parkbak`. Las secciones compartidas de .parkbak incluyen colecciones, historial, progreso, notas, suscripciones, recursos y conversaciones de la taberna, ajustes comunes y sesiones opcionales. Consulta los elementos omitidos en el informe. Comprueba los favoritos y el progreso tras la importación y guarda por separado los archivos descargados.

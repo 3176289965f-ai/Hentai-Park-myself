@@ -20,12 +20,13 @@
 
 **[Descargar](https://github.com/twobirdsfly/Hentai-Park/releases/latest)**
 
-**Para el uso diario, recomendamos la aplicación para teléfonos Android.** Solo en teléfonos Android se han probado en dispositivos reales las funciones, la interfaz y la experiencia de uso. En Windows e iOS aún faltan algunas funciones de Android.
+HentaiPark nació como una aplicación exclusiva para teléfonos Android. **La versión para teléfonos Android sigue siendo la única que recomiendo para el uso diario.** Es la única cuya interfaz y manejo he probado y afinado en dispositivos reales. La versión para tabletas Android y todos los demás clientes siguen en fase de prototipo.
 
-- **Android 7.0+** — La mayoría de los teléfonos y tabletas Android usan `arm64-v8a`.
-- En Windows, elige el instalador o el ZIP portátil para x64 o ARM64 según tu dispositivo.
-- iOS requiere iOS 15 o posterior. Los archivos IPA deben firmarse antes de instalarlos; consulta las [diferencias entre plataformas](PLATFORMS.md#ios).
-- La versión web es una demo. Por ahora no la recomendamos como cliente principal de uso diario. Puedes [alojarla en tu servidor](../../../clients/web/DEPLOYMENT.md) para una persona. El acceso remoto requiere HTTPS y una credencial de la instancia. Los clientes no se sincronizan automáticamente.
+- **Teléfonos y tabletas Android** admiten el APK para Android 7.0 o posterior. A la mayoría les corresponde `arm64-v8a`. La interfaz y los controles para tabletas siguen en pruebas.
+- **iPhone y iPad** requieren iOS o iPadOS 15 o posterior. Hay que firmar el IPA antes de instalarlo.
+- **Windows** ofrece instaladores y archivos ZIP portátiles para x64 y ARM64.
+- **macOS** tiene un cliente nativo en desarrollo. La versión publicada aún no incluye un paquete para macOS.
+- **Web** se puede [alojar en un servidor propio](../../../clients/web/DEPLOYMENT.md) para una persona. El acceso remoto requiere HTTPS y credenciales de la instancia. Los clientes no se sincronizan automáticamente.
 
 [Plataformas e instalación](PLATFORMS.md)
 
@@ -103,6 +104,14 @@ Usa Issues e indica versión, sitio y pasos. Oculta cuentas, cookies, tokens, co
     <img alt="Estrellas a lo largo del tiempo" src="https://api.star-history.com/svg?repos=twobirdsfly/Hentai-Park&amp;type=Date">
   </picture>
 </a>
+
+## Cómo empezó todo
+
+Un amigo comentó en broma que era un lío tener que buscar las cosas en tantos sitios. Le hice un juguetito para que se entretuviera. No esperaba que le interesara a tanta gente.
+
+La versión de Android quedó casi lista en unas dos semanas. Luego quise llevarla a otras plataformas, pero claude me bloqueó la cuenta, gemini me pedía verificar mi identidad cada dos por tres y gpt se volvía torpe de repente. Entre los tres, el ritmo bajó bastante. Por ahora sigo recomendando la versión para teléfonos Android.
+
+La verdad es que yo uso poco la aplicación. Si os encontráis algún fallo, podéis abrir un [issue](https://github.com/twobirdsfly/Hentai-Park/issues). También se agradecen los [PR](https://github.com/twobirdsfly/Hentai-Park/pulls) para mejorar el proyecto.
 
 ---
 
