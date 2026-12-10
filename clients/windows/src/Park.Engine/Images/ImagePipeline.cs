@@ -15,10 +15,24 @@ public sealed class ImagePipeline
     public const int MaxImageBytes = 20 * 1024 * 1024;
 
     private readonly ParkHttpService _http;
+    private readonly SemaphoreSlim _disk = new(1, 1);
+    private long _generation;
 
     public ImagePipeline(ParkHttpService http)
     {
         _http = http;
+    }
+
+    public static bool NeedsComicPageTransform(ChapterPage page) =>
+        page.Transform is { Type: "unscramble-strips", Segments: > 1 };
+
+    public async Task<byte[]> FetchComicPageAsync(SourceManifest? source, ChapterPage page, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(page.Url)) throw new InvalidDataException();
+        var bytes = await FetchImageBytesAsync(source, page.Url, page.Headers, ct).ConfigureAwait(false);
+        return NeedsComicPageTransform(page)
+            ? await ComicPageImage.PrepareAsync(bytes, page.Transform!.Segments, ct).ConfigureAwait(false)
+            : bytes;
     }
 
     public async Task<byte[]> FetchImageBytesAsync(
@@ -33,39 +47,85 @@ public sealed class ImagePipeline
         var partition = source?.Key ?? "_public";
         var decryptSpec = source?.ImageDecrypt;
         var cacheIdentity = $"{partition}|{url}|{decryptSpec?.Type}:{decryptSpec?.Key}:{decryptSpec?.Iv}";
+        return await FetchCachedAsync(partition, cacheIdentity, async () =>
+        {
+            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (source is not null)
+            {
+                foreach (var (k, v) in source.ImageHeaders) headers[k] = v;
+            }
+            if (extraHeaders is not null)
+            {
+                foreach (var (k, v) in extraHeaders) headers[k] = v;
+            }
+
+            var raw = await _http.DownloadBytesValidatedAsync(uri, headers, MaxImageBytes, ct).ConfigureAwait(false);
+            return ProcessImagePayload(raw, decryptSpec);
+        }, ct).ConfigureAwait(false);
+    }
+
+    internal async Task<byte[]> FetchCachedAsync(string partition, string cacheIdentity, Func<Task<byte[]>> load,
+        CancellationToken ct, bool refresh = false)
+    {
         var cacheHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(cacheIdentity)));
         var cacheFile = Path.Combine(AppPaths.CacheDir, "images", partition, $"{cacheHash}.img");
 
-        if (File.Exists(cacheFile))
-        {
-            var cached = await File.ReadAllBytesAsync(cacheFile, ct).ConfigureAwait(false);
-            if (IsSupportedImageMagic(cached)) return cached;
-            try { File.Delete(cacheFile); } catch { /* ignore */ }
-        }
-
-        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        if (source is not null)
-        {
-            foreach (var (k, v) in source.ImageHeaders) headers[k] = v;
-        }
-        if (extraHeaders is not null)
-        {
-            foreach (var (k, v) in extraHeaders) headers[k] = v;
-        }
-
-        var raw = await _http.DownloadBytesValidatedAsync(uri, headers, MaxImageBytes, ct).ConfigureAwait(false);
-        var decoded = ProcessImagePayload(raw, decryptSpec);
-
+        long generation;
+        await _disk.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            await AppPaths.WriteFileAtomicAsync(cacheFile, decoded, ct).ConfigureAwait(false);
+            generation = _generation;
+            if (!refresh && File.Exists(cacheFile))
+            {
+                var cached = await File.ReadAllBytesAsync(cacheFile, ct).ConfigureAwait(false);
+                if (IsSupportedImageMagic(cached)) return cached;
+                try { File.Delete(cacheFile); } catch (IOException) { }
+            }
+        }
+        finally { _disk.Release(); }
+
+        var decoded = await load().ConfigureAwait(false);
+
+        await _disk.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (generation == _generation)
+                await AppPaths.WriteFileAtomicAsync(cacheFile, decoded, ct).ConfigureAwait(false);
         }
         catch
         {
             // Disk cache failure never blocks image rendering
         }
 
+        finally { _disk.Release(); }
         return decoded;
+    }
+
+    public async Task ClearCacheAsync()
+    {
+        await _disk.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            _generation++;
+            await Task.Run(() =>
+            {
+                var root = new DirectoryInfo(Path.Combine(AppPaths.CacheDir, "images"));
+                if (!root.Exists) return;
+                if (root.Attributes.HasFlag(FileAttributes.ReparsePoint) || root.Parent!.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                    throw new IOException();
+                foreach (var partition in root.EnumerateDirectories())
+                {
+                    if (partition.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
+                    foreach (var file in partition.EnumerateFiles("*.img"))
+                    {
+                        var key = Path.GetFileNameWithoutExtension(file.Name);
+                        if (key.Length == 64 && key.All(char.IsAsciiHexDigit) && !file.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                            file.Delete();
+                    }
+                }
+            }).ConfigureAwait(false);
+        }
+        finally { _disk.Release(); }
     }
 
     public static byte[] ProcessImagePayload(byte[] raw, ImageDecryptSpec? decryptSpec)
@@ -126,29 +186,5 @@ public sealed class ImagePipeline
     /// Unscrambles BGRA8 pixel buffer vertically sliced into N reversed horizontal strips (e.g. JMComic unscramble-strips).
     /// </summary>
     public static byte[] UnscrambleBgraStrips(ReadOnlySpan<byte> sourcePixels, int width, int height, int segments)
-    {
-        if (segments <= 1 || height < segments) return sourcePixels.ToArray();
-        var stride = width * 4;
-        var output = new byte[sourcePixels.Length];
-        var remainder = height % segments;
-        var baseStripHeight = height / segments;
-        var dstY = 0;
-
-        for (var i = 0; i < segments; i++)
-        {
-            var srcIndex = segments - 1 - i;
-            var stripRows = baseStripHeight + (srcIndex == segments - 1 ? remainder : 0);
-            var srcY = height - ((i + 1) * baseStripHeight) - (srcIndex == segments - 1 ? remainder : (i > 0 ? remainder : 0));
-            // Exact reverse strip slice calculation
-            var computedSrcY = 0;
-            for (var k = 0; k < srcIndex; k++)
-                computedSrcY += baseStripHeight;
-
-            srcY = computedSrcY;
-            var byteCount = stripRows * stride;
-            sourcePixels.Slice(srcY * stride, byteCount).CopyTo(output.AsSpan(dstY * stride, byteCount));
-            dstY += stripRows;
-        }
-        return output;
-    }
+        => ComicPageImage.Reorder(sourcePixels, width, height, segments, CancellationToken.None);
 }

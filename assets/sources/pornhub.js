@@ -9,7 +9,7 @@ Park.register({
     "ru": {"成人视频播放数据解析失败": "Не удалось разобрать данные воспроизведения видео для взрослых", "综合成人视频，支持推荐、搜索和多清晰度播放": "Видео для взрослых с рекомендациями, поиском и выбором качества"},
     "ar": {"成人视频播放数据解析失败": "تعذر تحليل بيانات تشغيل الفيديو للبالغين", "综合成人视频，支持推荐、搜索和多清晰度播放": "فيديوهات للبالغين مع توصيات وبحث وخيارات جودة متعددة"},
   },
-  key: 'pornhub', name: 'Pornhub', version: '0.0.13', minAppVersion: '0.13.6', type: 'video', category: 'adult',
+  key: 'pornhub', name: 'Pornhub', version: '0.0.14', minAppVersion: '0.13.6', type: 'video', category: 'adult',
   color: '#FF9900', description: '综合成人视频，支持推荐、搜索和多清晰度播放',
   homepage: 'https://www.pornhub.com', domains: ['pornhub.com'], language: 'en',
   network: {mode: 'auto', origin: 'https://www.pornhub.com', vpnHint: true},
@@ -44,14 +44,15 @@ Park.register({
     if (r.body.length > 4 * 1024 * 1024) throw Park.error('PARSE', '影片页面过大');
     return {html: r.body, doc: Park.html.parse(r.body), url: finalUrl.href};
   },
-  cards(doc) {
+  cards(doc, {requireCover = true} = {}) {
     const items = [], seen = new Set();
     for (const c of doc.querySelectorAll('li[data-video-vkey]')) {
       const a = c.querySelector('.title a[href]') || c.querySelector('a[href*="view_video.php"]'), img = c.querySelector('img');
       const m = a && /(?:\?|&)viewkey=([a-z0-9]{5,64})(?:&|$)/.exec(a.getAttribute('href') || '');
       const title = Park.html.text(a), cover = img && (img.getAttribute('data-image') || img.getAttribute('src'));
-      if (!m || !title || !/^https:\/\//.test(cover || '') || seen.has(m[1])) continue;
-      seen.add(m[1]); items.push({id: m[1], title, cover, coverAspect: 16/9, duration: Park.html.text(c.querySelector('.duration')),
+      const image = /^https:\/\//.test(cover || '') ? cover : undefined;
+      if (!m || !title || (requireCover && !image) || seen.has(m[1])) continue;
+      seen.add(m[1]); items.push({id: m[1], title, cover: image, coverAspect: 16/9, duration: Park.html.text(c.querySelector('.duration')),
         views: Park.utils.parseCount(Park.html.text(c.querySelector('.views var, .videoViews'))), uploader: Park.html.text(c.querySelector('.usernameWrap a, .uploaderLink'))});
     }
     return items;
@@ -143,12 +144,49 @@ Park.register({
     const url = Park.url.site(this, value);
     if (!url) return null;
     if (/^\/(?:channels|model|pornstar|users)\/[a-z0-9_-]+(?:\/videos)?\/?$/i.test(url.pathname) && !url.search && !url.hash) {
-      return {type: 'search', url: url.href};
+      return {type: 'search', url: this.creatorVideos(url.href).href, authorPlaylist: true};
     }
     return null;
   },
   async searchLink(value, req = {}) {
-    return this.listing(this.pageUrl(value, 'creator'), req, 'creator');
+    const author = this.creatorVideos(value);
+    const page = Math.max(1, Math.floor(Number(req.page) || 1));
+    const url = req.cursor ? Park.url.site(this, req.cursor) : new URL(author);
+    if (!url || url.pathname.toLowerCase() !== author.pathname.toLowerCase()) {
+      throw Park.error('CONFIG', '视频列表地址无效');
+    }
+    if (!req.cursor && page > 1) url.searchParams.set('page', page);
+    const {doc, url: finalUrl} = await this.getPage(url.href);
+    if (new URL(finalUrl).pathname.toLowerCase().replace(/\/$/, '') !== author.pathname.toLowerCase()) {
+      throw Park.error('PARSE', '视频列表地址无效');
+    }
+    const grid = doc.querySelector('#showAllChanelVideos') || doc.querySelector('#mostRecentVideosSection') ||
+      doc.querySelector('#videoLists') || doc.querySelector('.videosListing .pageWrapper ul.videoList') ||
+      doc.querySelector('#videosSection') ||
+      doc.querySelector('ul.videos.videosGridWrapper');
+    if (!grid) throw Park.error('PARSE', '媒体数据无效');
+    const items = this.cards(grid, {requireCover: false});
+    const links = doc.querySelectorAll('link[rel="next"][href], .page_next a[href], a[rel="next"][href], .pagination a[href], .pagination3 a[href], nav[class*="pagination"] a[href]');
+    let cursor, laterPage = false;
+    for (const a of links) {
+      const next = Park.url.site(this, a.getAttribute('href'), finalUrl);
+      if (!next || next.pathname.toLowerCase().replace(/\/$/, '') !== author.pathname.toLowerCase()) continue;
+      const number = Number(next.searchParams.get('page') || a.getAttribute('data-page'));
+      if (number > page) laterPage = true;
+      if (number === page + 1) { cursor = next.href; break; }
+    }
+    if (!cursor && laterPage) {
+      const next = new URL(finalUrl);
+      next.searchParams.set('page', page + 1);
+      cursor = next.href;
+    }
+    return {items, page, hasNext: !!cursor, cursor};
+  },
+  creatorVideos(value) {
+    const url = Park.url.site(this, value);
+    const match = url && /^(\/(?:channels|model|pornstar|users)\/[a-z0-9_-]+)(?:\/videos)?\/?$/i.exec(url.pathname);
+    if (!match) throw Park.error('CONFIG', '视频列表地址无效');
+    return new URL(match[1] + '/videos', url.origin);
   },
   async detail(id) {
     id = this.validId(id);

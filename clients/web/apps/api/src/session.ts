@@ -146,7 +146,7 @@ export function installSessions(
     }
 
     if (!current && mode === 'local') {
-      current = create(reply, Boolean(security?.appLockEnabled && security?.appLockPinHash));
+      current = create(reply, canLock(security));
     }
     if (current) attached.set(request, current);
 
@@ -189,6 +189,7 @@ export function installSessions(
       authenticated: Boolean(current),
       locked: Boolean(current?.locked),
       hasPin: Boolean(security?.appLockPinHash),
+      hasInstanceCredential: Boolean(options.authToken ?? process.env.AUTH_TOKEN),
       csrfToken: current?.csrf,
     };
   };
@@ -229,7 +230,7 @@ export function installSessions(
       ) {
         throw failure(401, 'AUTH');
       }
-    } else if (security?.appLockEnabled && security?.appLockPinHash) {
+    } else if (canLock(security)) {
       const supplied = typeof body?.token === 'string' ? body.token : '';
       if (!verifyCredential(supplied, security)) throw failure(401, 'AUTH');
     }

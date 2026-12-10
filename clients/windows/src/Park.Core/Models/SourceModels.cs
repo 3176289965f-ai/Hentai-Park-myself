@@ -100,12 +100,20 @@ public sealed record SourceCapabilities(
     bool OnlineGame = false,
     bool GameResources = false,
     bool Comments = false,
+    bool Related = false,
     bool PreviewContent = false,
     bool PostShortVideos = false,
     bool MetadataOnly = false,
     bool RankingOnly = false,
-    bool TavernAsset = false,
-    bool ResolveGameResource = false);
+    bool ResolveContentLink = false,
+    bool SearchLink = false,
+    bool Thumbnails = false,
+    bool Random = false,
+    bool ResolveLink = false,
+    bool MetadataSearch = false,
+    bool MetadataDetail = false, bool Interaction = false);
+
+public sealed record SiteInteraction(string Type, bool? Enabled, double? Rating, bool CanUnset);
 
 public sealed record ImageDecryptSpec(string Type, string Key, string Iv);
 
@@ -136,6 +144,11 @@ public sealed record SourceManifest(
     IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> I18n,
     JsonObject RawManifest)
 {
+    public bool OffersReference(string category) =>
+        (Capabilities.MetadataOnly || Capabilities.RankingOnly && Capabilities.MetadataDetail) &&
+        (Category == category || RawManifest["rankings"] is JsonArray boards &&
+            boards.OfType<JsonObject>().Any(board => board["category"]?.ToString() == category));
+
     public static SourceManifest FromJson(JsonObject obj)
     {
         var key = obj["key"]?.GetValue<string>() ?? string.Empty;
@@ -214,14 +227,16 @@ public sealed record SourceManifest(
             SubscriptionUpdates: Cap("subscriptionUpdates"),
             Album: Cap("album"),
             OnlineGame: Cap("onlineGame"),
-            TavernAsset: Cap("tavernAsset"),
             GameResources: Cap("gameResources"),
-            ResolveGameResource: Cap("resolveGameResource"),
             Comments: Cap("comments"),
+            Related: Cap("related"),
             PreviewContent: Cap("previewContent") || (obj["previewContent"]?.GetValue<bool>() ?? false),
             PostShortVideos: Cap("postShortVideos") || (obj["postShortVideos"]?.GetValue<bool>() ?? false),
             MetadataOnly: obj["metadataOnly"]?.GetValue<bool>() ?? false,
-            RankingOnly: obj["rankingOnly"]?.GetValue<bool>() ?? false);
+            RankingOnly: obj["rankingOnly"]?.GetValue<bool>() ?? false,
+            ResolveContentLink: Cap("resolveContentLink"), SearchLink: Cap("searchLink"),
+            Thumbnails: Cap("thumbnails"), Random: Cap("random"), ResolveLink: Cap("resolveLink"),
+            MetadataSearch: Cap("metadataSearch"), MetadataDetail: Cap("metadataDetail"), Interaction: Cap("interaction"));
 
         var i18n = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal);
         if (obj["i18n"] is JsonObject i18nObj)
@@ -384,9 +399,24 @@ public sealed record WorkPage(
     bool HasNext,
     string? Cursor);
 
-public sealed record TagEntry(string Name, string Keyword, int? Count = null, string? SearchTerm = null, JsonObject? Filters = null);
+public sealed record TagEntry(string Name, string Keyword, int? Count = null, JsonObject? Filters = null);
 public sealed record TagGroup(string Namespace, string Label, IReadOnlyList<TagEntry> Tags);
-public sealed record ChapterInfo(string Id, string Title);
+public sealed record ChapterInfo(string Id, string Title)
+{
+    public static IReadOnlyList<ChapterInfo>? ReadDirectory(JsonObject work)
+    {
+        if (work["chapters"] is not JsonArray rows) return null;
+        var chapters = new List<ChapterInfo>();
+        foreach (var row in rows.OfType<JsonObject>())
+        {
+            if (row["id"]?.ToString() is not { Length: > 0 } id) continue;
+            var title = row["title"] is JsonValue value && value.TryGetValue<string>(out var label) ? label : id;
+            chapters.Add(new(id, title));
+        }
+        return chapters;
+    }
+}
+public sealed record PageThumbnail(int? Index, string Url, int X, int Y, int Width, int Height);
 
 public sealed record ArticleBlock(string Type, string? Text = null, string? Url = null, string? VideoId = null, string? Preview = null);
 
@@ -397,15 +427,18 @@ public sealed record WorkDetail(
     IReadOnlyList<TagGroup> TagGroups,
     IReadOnlyList<ChapterInfo>? Chapters,
     string SingleChapterId,
-    IReadOnlyList<string> Thumbnails,
+    IReadOnlyList<PageThumbnail> Thumbnails,
     IReadOnlyList<WorkItem> Related,
     IReadOnlyList<WorkItem> Variants,
-    IReadOnlyList<ArticleBlock> Blocks)
+    IReadOnlyList<ArticleBlock> Blocks,
+    bool HasComments = false,
+    bool HasRelated = false,
+    bool HasThumbnailPages = false,
+    int? ThumbnailTotal = null,
+    bool CanSubscribe = false)
 {
     public IReadOnlyList<ChapterInfo> EffectiveChapters =>
-        Chapters is { Count: > 0 }
-            ? Chapters
-            : [new ChapterInfo(string.IsNullOrEmpty(SingleChapterId) ? "_" : SingleChapterId, Item.Title)];
+        Chapters ?? [new ChapterInfo(string.IsNullOrEmpty(SingleChapterId) ? "_" : SingleChapterId, Item.Title)];
 }
 
 public sealed record PageTransform(string Type, int Segments);
@@ -419,15 +452,6 @@ public sealed record ChapterPage(
     int? Width,
     int? Height,
     PageTransform? Transform);
-
-public sealed record VideoStream(
-    int Quality,
-    string Label,
-    string Url,
-    string Format,
-    bool Preferred,
-    IReadOnlyDictionary<string, string> Headers,
-    IReadOnlyDictionary<string, IReadOnlyList<string>> FallbackHosts);
 
 public sealed record TextChapterData(string Title, IReadOnlyList<string> Paragraphs)
 {

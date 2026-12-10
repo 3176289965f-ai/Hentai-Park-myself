@@ -19,6 +19,9 @@ public static partial class NativeWindowHelper
 
     public static nint GetHwnd(Window window) => WindowNative.GetWindowHandle(window);
 
+    [LibraryImport("user32.dll")]
+    internal static partial uint GetDoubleClickTime();
+
     public static AppWindow GetAppWindow(Window window)
     {
         var hwnd = GetHwnd(window);
@@ -79,8 +82,7 @@ public static partial class NativeWindowHelper
         }
         try
         {
-            appWindow.SetPresenter(AppWindowPresenterKind.CompactOverlay);
-            appWindow.Resize(new SizeInt32(480, 300));
+            appWindow.SetPresenter(CompactOverlayPresenter.Create());
             return true;
         }
         catch
@@ -114,15 +116,11 @@ public static partial class NativeWindowHelper
         }
     }
 
-    public static async Task<bool> AuthenticateWindowsHelloAsync(string reason)
+    public static async Task<bool> AuthenticateWindowsHelloAsync(Window owner, string reason)
     {
         try
         {
-            var availability = await UserConsentVerifier.CheckAvailabilityAsync();
-            if (availability != UserConsentVerifierAvailability.Available)
-                return false;
-
-            var result = await UserConsentVerifier.RequestVerificationAsync(reason);
+            var result = await UserConsentVerifierInterop.RequestVerificationForWindowAsync(GetHwnd(owner), reason);
             return result == UserConsentVerificationResult.Verified;
         }
         catch

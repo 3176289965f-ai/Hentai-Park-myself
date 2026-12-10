@@ -41,6 +41,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
   const [saveMessage, setSaveMessage] = useState('');
   const [backupMessage, setBackupMessage] = useState('');
   const [pinDraft, setPinDraft] = useState('');
+  const [currentPin, setCurrentPin] = useState('');
   const [hasPin, setHasPin] = useState(false);
   const [busy, setBusy] = useState(false);
   const [external, setExternal] = useState(false);
@@ -60,6 +61,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
     'tavernAssets',
     'tavernEdits',
     'tavernConversations',
+    'tavernConnections',
     'worldbookTerms',
     'subscriptionEventTargets',
     'settings',
@@ -136,11 +138,11 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
   };
 
   const confirmSensitiveExport = async () => {
-    const hasSensitive = include.some((k) => ['accounts', 'cookies'].includes(k));
+    const hasSensitive = include.some((k) => ['accounts', 'cookies', 'tavernConnectionSecrets'].includes(k));
     if (!hasSensitive) return true;
     return confirmAction({
-      title: t('导出备份'),
-      description: t('已选择导出站点凭据。备份未加密，确认继续？'),
+      title: t('备份包含未加密的账号或密钥'),
+      description: t('你勾选了站点账号、Cookie 或模型 API 密钥。导出的备份文件以明文或压缩格式存储这些凭据，请勿公开分享。确认继续导出？'),
       confirmLabel: t('确认导出'),
       danger: true,
     });
@@ -153,7 +155,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
       link.href = api.backupExportParkbakUrl(include);
       link.download = `hentai-park-${new Date().toISOString().slice(0, 10)}.parkbak`;
       link.click();
-      setBackupMessage(t('已开始下载 .parkbak 备份'));
+      setBackupMessage(t('已触发 .parkbak 备份下载（兼容 Android 客户端）'));
       return;
     }
     setBusy(true);
@@ -214,13 +216,12 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
         ? await api.backupImportParkbak(pendingParkbakFile)
         : await api.backupImport(pendingBackup!);
       if (value.imported !== true) throw new Error(t('服务端未确认导入完成'));
-      const skipped = Array.isArray(value.skipped) ? value.skipped : [];
-      setBackupMessage(skipped.length ? t('未恢复的项目') + ' · ' + skipped.join(', ') : t('备份已合并，请加载最新设置和相关页面。'));
+      setBackupMessage(t('备份已合并，请加载最新设置和相关页面。'));
       setPendingBackup(undefined);
       setPendingParkbakFile(undefined);
       setPreview(undefined);
       setExternal(true);
-      if (!skipped.length) showToast(t('备份导入成功'), 'success');
+      showToast(t('备份导入成功'), 'success');
     } catch (error) {
       setBackupMessage(errorMessage(error));
     } finally {
@@ -235,9 +236,11 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
     }
     setBusy(true);
     try {
-      const res = await api.session.setAppLockPin(pinDraft.trim());
-      setHasPin(res.hasPin);
+      const res = await api.session.setAppLockPin(pinDraft.trim(), hasPin ? currentPin : undefined);
+      setHasPin(res.configured);
+      setCurrentPin('');
       setPinDraft('');
+      setSaveMessage('');
       showToast(t('应用锁 PIN 已更新'), 'success');
     } catch (err) {
       setSaveMessage(errorMessage(err));
@@ -264,7 +267,9 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
     ['tavernEdits', t('文本版本历史')],
     ['tavernAssets', t('酒馆资源')],
     ['tavernConversations', t('酒馆会话')],
+    ['tavernConnections', t('模型连接设置')],
     ['worldbookTerms', t('世界书术语词包')],
+    ['tavernConnectionSecrets', t('模型API密钥（敏感）')],
     ['subscriptionEventTargets', t('更新关联目标')],
     ['accounts', t('站点账号（敏感）')],
     ['cookies', t('站点Cookie（敏感）')],
@@ -275,8 +280,8 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
     { title: '作品', keys: ['works', 'chapters', 'history', 'library', 'categories', 'novelNotes', 'downloads'] },
     { title: '订阅', keys: ['subscriptions', 'subscriptionSeen', 'subscriptionEvents', 'eventReadStates', 'subscriptionEventTargets'] },
     { title: '站点设置', keys: ['settings', 'sourceRegistry', 'sourceSettings'] },
-    { title: '酒馆', keys: ['tavernAssets','tavernEdits', 'tavernConversations', 'worldbookTerms'] },
-    { title: '隐私与安全', keys: ['accounts', 'cookies'] },
+    { title: '酒馆', keys: ['tavernAssets','tavernEdits', 'tavernConversations', 'tavernConnections', 'worldbookTerms'] },
+    { title: '隐私与安全', keys: ['tavernConnectionSecrets', 'accounts', 'cookies'] },
   ];
   const sections = [
     'appearance',
@@ -482,7 +487,10 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
           />
           <details className="advanced-options">
             <summary>{t('首页内容与顺序')}</summary>
-            <CollectionPreferences kind="home" settings={settings} onChange={(patch) => setSettings({ ...settings, ...patch })} />
+            <CollectionPreferences kind="home" settings={settings} disabled={busy || external} onChange={(patch) => {
+              const [key, value] = Object.entries(patch)[0]!;
+              void immediateSetting(key, value);
+            }} />
             <SourceOrderPreferences settings={settings} onChange={(patch) => setSettings({ ...settings, ...patch })} />
           </details>
           {saveButton}
@@ -497,6 +505,19 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
             <summary>{t('漫画阅读')}</summary>
             <div className="preference-group-fields">
               <PreferenceFields keys={comicKeys} settings={settings} onChange={(patch) => setSettings({ ...settings, ...patch })} />
+              <button
+                type="button"
+                className="chip"
+                onClick={() => setSettings(current => ({
+                  ...current,
+                  readerDim: 0,
+                  readerWarm: 0,
+                  readerGrayscale: false,
+                  readerInvert: false,
+                }))}
+              >
+                {t('重置滤镜')}
+              </button>
             </div>
           </details>
           <details className="preference-settings-group">
@@ -597,7 +618,9 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
               keys={['autoTranslateContent', 'tagDownloadReminders']}
               settings={settings}
               onChange={(patch) =>
-                setSettings({ ...settings, ...patch, ...(patch.autoTranslateContent === true ? { contentTranslationEnabled: true } : {}) })
+                setSettings({ ...settings, ...patch,
+                  ...(patch.autoTranslateContent === true ? { contentTranslationEnabled: true } : {}),
+                  ...(patch.tagDownloadReminders === true ? { tagDownloadIgnoredSources: [] } : {}) })
               }
             />
             <CollectionPreferences kind="languages" settings={settings} onChange={(patch) => setSettings({ ...settings, ...patch })} />
@@ -638,12 +661,21 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
         <section className="settings-panel">
           {field('coverBlur', '模糊封面', settings.coverBlur === true)}
           {field('appLockEnabled', '启用应用锁', settings.appLockEnabled === true)}
-          <PreferenceFields
-            keys={['appLockAfter']}
-            settings={settings}
-            onChange={(patch) => setSettings({ ...settings, ...patch })}
-          />
+          {settings.appLockEnabled === true && (
+            <PreferenceFields
+              keys={['appLockAfter']}
+              settings={settings}
+              onChange={(patch) => setSettings({ ...settings, ...patch })}
+            />
+          )}
           <div className="form-row" style={{ marginBlock: 12 }}>
+            {hasPin && (
+              <label>
+                {t('输入应用锁 PIN')}
+                <input type="password" autoComplete="current-password" value={currentPin}
+                  onChange={(event) => setCurrentPin(event.target.value)} />
+              </label>
+            )}
             <label style={{ flex: 1 }}>
               {hasPin ? t('更新应用锁 PIN') : t('设置应用锁 PIN（推荐）')}
               <input
@@ -659,18 +691,20 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
             <button
               type="button"
               className="chip"
-              disabled={busy || pinDraft.trim().length < 4}
+              disabled={busy || pinDraft.trim().length < 4 || (hasPin && !currentPin)}
               onClick={() => void saveAppLockPin()}
             >
               {t('保存 PIN')}
             </button>
-            {(hasPin || state.data?.[0].mode === 'server') ? (
+            {settings.appLockEnabled === true && (hasPin || state.data?.[0].hasInstanceCredential) ? (
               <button
                 type="button"
                 className="chip"
                 disabled={busy}
                 onClick={() =>
-                  void api.session.lock().then(() => window.dispatchEvent(new Event('hp:app-locked'))).catch(() => {})
+                  void api.session.lock().then((session) => {
+                    if (session.locked) window.dispatchEvent(new Event('hp:app-locked'));
+                  }).catch((error) => setSaveMessage(errorMessage(error)))
                 }
               >
                 {t('立即锁定')}
@@ -793,7 +827,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
             ))}
           </div>
           <p className="muted">
-            {t('Web JSON 用于 Web 恢复。与 Android 交换时请选择 .parkbak，平台专用数据只能在原客户端恢复。')}
+            {t('支持与 Android 客户端互通的 .parkbak 压缩备份及 Web JSON 备份。导出敏感分区前会确认明文凭据风险。')}
           </p>
           <div className="action-row">
             <button className="primary-link" disabled={busy} onClick={() => void exportBackup('parkbak')}>
@@ -818,7 +852,6 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
               <h3>{t('合并预览')}</h3>
               <p>{t('确认时按服务端当时状态重新检查并合并；冲突保留较新记录，恢复的站点保持禁用。')}</p>
               <div className="table-scroll" tabIndex={0} role="region" aria-label={t('备份合并预览')}>
-                {!!preview.skipped?.length && <p>{t('未恢复的项目')} · {preview.skipped.join(', ')}</p>}
                 <table className="backup-preview-table">
                   <thead>
                     <tr>

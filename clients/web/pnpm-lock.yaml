@@ -80,6 +80,9 @@ importers:
 
   apps/task-worker:
     dependencies:
+      '@hentai-park/source-contract':
+        specifier: workspace:*
+        version: link:../../packages/source-contract
       '@hentai-park/source-host':
         specifier: workspace:*
         version: link:../../packages/source-host

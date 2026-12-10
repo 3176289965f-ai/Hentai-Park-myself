@@ -51,13 +51,25 @@ public static partial class DiagnosticsSanitizer
         "requestId", "elapsedMs", "attempt", "bytes", "items", "generation",
     ];
 
+    // 站点声明只能贡献受枚举、数值或固定文案约束的字段；站点身份、操作和事件由宿主给出。
+    public static bool IsPluginField(string key) =>
+        key is "level" or "method" or "stage" or "outcome" or "code" or "status" or "reason" or "transport" or "message" ||
+        Array.IndexOf(NumericKeys, key) >= 0;
+
     public static Dictionary<string, string> FromError(Exception error)
     {
         if (error is not SourceError se)
         {
             return new Dictionary<string, string>(StringComparer.Ordinal)
             {
-                ["type"] = NonIdentRegex().Replace(error.GetType().Name, string.Empty),
+                ["type"] = error switch
+                {
+                    OperationCanceledException => nameof(OperationCanceledException),
+                    UnauthorizedAccessException => nameof(UnauthorizedAccessException),
+                    IOException => nameof(IOException),
+                    TimeoutException => nameof(TimeoutException),
+                    _ => nameof(Exception),
+                },
             };
         }
 
@@ -67,7 +79,8 @@ public static partial class DiagnosticsSanitizer
             ["message"] = se.RawMessage,
         };
         if (se.Status is { } st) map["status"] = st.ToString();
-        foreach (var (k, v) in se.Diagnostics) map[k] = v;
+        foreach (var (k, v) in se.Diagnostics)
+            if (IsPluginField(k)) map.TryAdd(k, v);
         return map;
     }
 
@@ -126,11 +139,8 @@ public static partial class DiagnosticsSanitizer
         }
 
         var type = Str("type");
-        if (type is not null)
-        {
-            var cleanedType = NonIdentRegex().Replace(type, string.Empty);
-            if (cleanedType.Length is > 0 and <= 64) result["type"] = cleanedType;
-        }
+        if (type is nameof(OperationCanceledException) or nameof(UnauthorizedAccessException)
+            or nameof(IOException) or nameof(TimeoutException) or nameof(Exception)) result["type"] = type;
 
         var msg = Str("message");
         if (msg is not null && msg.Length <= 200 && (L.HasMessage(msg) || (pluginHasMessage?.Invoke(msg) ?? false)))
@@ -150,8 +160,6 @@ public static partial class DiagnosticsSanitizer
     [GeneratedRegex(@"^(?:[a-zA-Z0-9-]+\.)*[a-zA-Z0-9-]+$")]
     private static partial Regex HostRegex();
 
-    [GeneratedRegex(@"[^A-Za-z0-9_]")]
-    private static partial Regex NonIdentRegex();
 }
 
 public sealed record DiagnosticRecord(long TimestampMs, IReadOnlyDictionary<string, string> Fields)
@@ -172,6 +180,7 @@ public sealed record DiagnosticRecord(long TimestampMs, IReadOnlyDictionary<stri
 public sealed class AppLog
 {
     public static AppLog Instance { get; } = new();
+    private static readonly Lock CrashGate = new();
 
     private readonly Lock _lock = new();
     private readonly LinkedList<DiagnosticRecord> _recent = new();
@@ -186,6 +195,7 @@ public sealed class AppLog
     public async Task InitializeAsync()
     {
         AppPaths.EnsureDirectories();
+        await Task.Run(CleanCrashHistory).ConfigureAwait(false);
         var prefPath = AppPaths.LogPreferencesFile;
         if (File.Exists(prefPath))
         {
@@ -248,28 +258,60 @@ public sealed class AppLog
         Record(payload);
     }
 
-    public void RecordCrashSync(Exception ex)
+    private static string CrashLine(long timestamp) =>
+        JsonSerializer.Serialize(new { ts = timestamp, fields = new { @event = "crash", reason = "NATIVE_CRASH" } });
+
+    private static void CleanCrashHistory()
+    {
+        lock (CrashGate)
+        {
+            foreach (var name in new[] { "crash.log", "crash.log.1" })
+            {
+                var path = Path.Combine(AppPaths.LogsDir, name);
+                if (!File.Exists(path)) continue;
+                try
+                {
+                    var clean = new StringBuilder();
+                    bool changed = false;
+                    foreach (var line in File.ReadLines(path))
+                    {
+                        try
+                        {
+                            using var json = JsonDocument.Parse(line);
+                            var row = json.RootElement;
+                            if (row.ValueKind == JsonValueKind.Object && row.TryGetProperty("ts", out var stamp)
+                                && stamp.ValueKind == JsonValueKind.Number && stamp.TryGetInt64(out var timestamp)
+                                && timestamp is >= 0 and <= 253402300799999)
+                            {
+                                var record = CrashLine(timestamp);
+                                clean.Append(record).Append('\n');
+                                changed |= record != line;
+                                continue;
+                            }
+                        }
+                        catch (JsonException) { }
+                        changed = true;
+                    }
+                    if (changed) AppPaths.WriteTextAtomicAsync(path, clean.ToString()).GetAwaiter().GetResult();
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+    }
+
+    public void RecordCrashSync(Exception _)
     {
         try
         {
             AppPaths.EnsureDirectories();
             var crashPath = Path.Combine(AppPaths.LogsDir, "crash.log");
-            if (File.Exists(crashPath) && new FileInfo(crashPath).Length >= 256 * 1024)
+            lock (CrashGate)
             {
-                File.Move(crashPath, $"{crashPath}.1", overwrite: true);
+                if (File.Exists(crashPath) && new FileInfo(crashPath).Length >= 256 * 1024)
+                    File.Move(crashPath, $"{crashPath}.1", overwrite: true);
+                File.AppendAllText(crashPath, CrashLine(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) + "\n", Encoding.UTF8);
             }
-            var sanitized = DiagnosticsSanitizer.Sanitize(new Dictionary<string, object?>
-            {
-                ["event"] = "crash",
-                ["reason"] = "NATIVE_CRASH",
-                ["type"] = ex.GetType().Name,
-            });
-            var line = JsonSerializer.Serialize(new
-            {
-                ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                fields = sanitized,
-            }) + "\n";
-            File.AppendAllText(crashPath, line, Encoding.UTF8);
         }
         catch
         {

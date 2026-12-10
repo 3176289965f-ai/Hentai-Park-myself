@@ -20,12 +20,13 @@
 
 **[Download](https://github.com/twobirdsfly/Hentai-Park/releases/latest)**
 
-**We recommend the Android phone app for everyday use.** Android phones are the only devices on which we’ve tested functionality, interface layout and interactions. Windows and iOS still lack some Android features.
+HentaiPark started as an app just for Android phones. **The Android phone app is still the only version I recommend for everyday use.** It’s the only one whose layout and interactions I’ve tested and fine-tuned on real devices. The Android tablet experience and every other client are still prototypes.
 
-- **Android 7.0+** — Most Android phones and tablets use `arm64-v8a`.
-- For Windows, choose the x64 or ARM64 installer or portable ZIP for your device.
-- iOS requires iOS 15 or later. IPA files must be signed before installation; see [platform differences](PLATFORMS.md#ios).
-- The web version is currently a demo. We don’t recommend it as your primary client for everyday use. You can [host it yourself](../../../clients/web/DEPLOYMENT.md) for one user. Remote access requires HTTPS and an instance credential. Clients do not sync automatically.
+- **Android phones and tablets** can both use the Android 7.0+ APK. Most devices take `arm64-v8a`. The tablet layout and controls are still being tried out.
+- **iPhone and iPad** require iOS or iPadOS 15 or later. Sign the IPA before installing it.
+- **Windows** has x64 and ARM64 installers and portable ZIPs.
+- **macOS** has a native client in development. The current release has no macOS download.
+- **Web** can be [self-hosted](../../../clients/web/DEPLOYMENT.md) for one user. Remote access requires HTTPS and instance credentials. Data doesn’t sync automatically across clients.
 
 [Platforms and installation](PLATFORMS.md)
 
@@ -64,6 +65,8 @@ Configure sign-in under More → Sites and proxies under More → Network when n
 
 [View all sites, rankings and reverse image search services](SITES.md)
 
+**Third-party plugins** are published and maintained independently by their authors. Repository recommendations in this README are for reference only. Before installing a plugin or an update, decide for yourself whether it is safe to use.
+
 <a id="faq"></a>
 
 ## Limitations and FAQ
@@ -101,6 +104,14 @@ Use Issues and include the app version, site and steps to reproduce. Redact acco
     <img alt="Stars over time" src="https://api.star-history.com/svg?repos=twobirdsfly/Hentai-Park&amp;type=Date">
   </picture>
 </a>
+
+## How this got started
+
+It started when a friend complained about how much trouble it was to find things. I thought I’d build them a little toy, and I didn’t expect so many people to take an interest.
+
+The Android app was mostly done in about two weeks. I planned to bring it to other platforms next, but Claude banned my account, Gemini kept asking me to verify my identity, and GPT could get dumber at any moment. That slowed updates down quite a bit. For now, I recommend starting with the Android app.
+
+If you run into a problem, please open an [issue](https://github.com/twobirdsfly/Hentai-Park/issues). [PRs](https://github.com/twobirdsfly/Hentai-Park/pulls) to improve the project are welcome too.
 
 ---
 

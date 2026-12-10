@@ -1,18 +1,20 @@
 import { useContext, useEffect, useRef, useState } from 'react';
-import { EmptyState, StatusMessage, showToast } from '@hentai-park/design-system';
-import { chapterIdentityKey, workIdentityKey } from '@hentai-park/domain-model';
-import { api, request, type ApiWork, type Source } from '../api.js';
+import { EmptyState, StatusMessage, confirmAction, showToast } from '@hentai-park/design-system';
+import { api, historyScopeKey, type ApiWork, type Source } from '../api.js';
 import { SourceCatalog, navigateClick } from '../app/app-context.js';
 import { FeatureIcon, categoryInScope, categoryLabels, domainHref, domainOrder } from '../browse-ui.js';
 import { clearBrowseSessions } from '../browse-session-cache.js';
 import { clearCoverImages } from '../cover-image.js';
 import { HomeSourcePicker, useHomePreferences } from '../home-preferences.js';
+import { siteResponseTimes } from '../site-speed.js';
 import { HomeSource } from '../home-source.js';
 import { t } from '../i18n.js';
 import { PageHeader, errorMessage, useAsync, useServerVersion } from '../page-ui.js';
 import { usePreferences } from '../preferences.js';
 import { SearchBox } from '../shared/search-combobox.js';
 import { WorkCard } from '../shared/work-card.js';
+import { isWorkBlocked } from '@hentai-park/domain-model';
+import { DiscoveryTranslation, useDiscoveryTranslation } from '../discovery-translation.js';
 
 export function DiscoverPage({
   navigate,
@@ -24,6 +26,7 @@ export function DiscoverPage({
   sitesOnly?: boolean;
 }) {
   const homePreferences = useHomePreferences();
+  const translation = useDiscoveryTranslation();
   const prefs = usePreferences();
   const historyVersion = useServerVersion(['chapter.progressed', 'work.updated', 'account.updated']);
   const params = new URLSearchParams(window.location.search);
@@ -132,14 +135,25 @@ export function DiscoverPage({
   );
 
   useEffect(() => setHiddenHistory([]), [scope, sitesOnly]);
+  const visibleHistory = (history.data ?? []).filter(({ entry, work }) =>
+    !hiddenHistory.includes(historyScopeKey(entry)) && !(work && isWorkBlocked(work, prefs.settings)),
+  );
 
-  const removeHistory = async (key: string) => {
+  const removeHistory = async (key: string, title: string) => {
     if (removingHistory) return;
     setRemovingHistory(key);
     try {
-      await request('/api/v1/history', { method: 'DELETE', body: JSON.stringify({ scopeKeys: [key] }) });
+      if (!await confirmAction({
+        title: t('删除所选访问记录？收藏、已读状态和下载文件都会保留。'),
+        description: title,
+        confirmLabel: t('删除'),
+        danger: true,
+      })) return;
+      await api.deleteHistoryEntries([key]);
       setHiddenHistory((value) => [...value, key]);
       window.dispatchEvent(new Event('hp:invalidate'));
+    } catch (error) {
+      showToast(errorMessage(error), 'danger');
     } finally {
       setRemovingHistory(undefined);
     }
@@ -172,9 +186,10 @@ export function DiscoverPage({
       observer.disconnect();
       track.removeEventListener('scroll', update);
     };
-  }, [history.data?.length]);
+  }, [visibleHistory.length, sitesOnly]);
 
   const sourcePositions = new Map(homePreferences.order.map((source, index) => [source, index]));
+  const responseTimes = siteResponseTimes();
   const baselinePositions = new Map(
     (sources.data ?? knownSources).map((source, index) => [source.source, source.defaultOrder ?? index]),
   );
@@ -182,6 +197,8 @@ export function DiscoverPage({
     .filter((item) => item.installed !== false && item.enabled)
     .sort(
       (a, b) =>
+        (responseTimes?.get(a.source) ?? Number.MAX_SAFE_INTEGER) -
+          (responseTimes?.get(b.source) ?? Number.MAX_SAFE_INTEGER) ||
         (sourcePositions.get(a.source) ?? Number.MAX_SAFE_INTEGER) -
           (sourcePositions.get(b.source) ?? Number.MAX_SAFE_INTEGER) ||
         (baselinePositions.get(a.source) ?? Number.MAX_SAFE_INTEGER) -
@@ -216,15 +233,17 @@ export function DiscoverPage({
   };
 
   const refreshHome = async () => {
-    if (refreshing) return;
+    if (refreshing || !prefs.ready || prefs.settings.dataSavingMode !== 'off') return;
     setRefreshing(true);
     try {
-      await api.discovery({ categories: scope, refresh: true }).catch(() => undefined);
+      const result = await api.discovery({ categories: scope, refresh: true });
       clearBrowseSessions();
       clearCoverImages();
-      window.dispatchEvent(new Event('hp:browse-invalidated'));
       setRetries((v) => v + 1);
-      showToast(t('已刷新推荐内容'), 'success');
+      if (result.sources.some(source => source.status === 'error')) showToast(t('部分站点暂不可用'), 'danger');
+      else showToast(t('已刷新推荐内容'), 'success');
+    } catch (error) {
+      showToast(errorMessage(error), 'danger');
     } finally {
       setRefreshing(false);
     }
@@ -291,17 +310,29 @@ export function DiscoverPage({
       </StatusMessage>
     ) : null;
 
+  if (!prefs.ready) {
+    return prefs.error ? (
+      <StatusMessage tone="danger" title={t('加载失败')}>
+        {prefs.error}
+        <button className="chip" onClick={() => window.dispatchEvent(new Event('hp:invalidate'))}>{t('重试')}</button>
+      </StatusMessage>
+    ) : <p role="status">{t('加载中')}</p>;
+  }
   return (
-    <>
+    <DiscoveryTranslation.Provider value={sitesOnly ? null : translation}>
       <PageHeader
         title={sitesOnly ? t('全部站点') : category ? t(categoryLabels[category] ?? category) : t('发现')}
         description={category ? undefined : t('按内容领域发现，前往喜欢的站点继续浏览。')}
       >
         {!sitesOnly ? (
-          <button type="button" className="chip" disabled={refreshing} onClick={() => void refreshHome()}>
+          <button type="button" className="chip" disabled={refreshing || !prefs.ready || prefs.settings.dataSavingMode !== 'off'} onClick={() => void refreshHome()}>
             {refreshing ? t('正在刷新…') : t('刷新推荐')}
           </button>
         ) : null}
+        {!sitesOnly && <>
+          <button className="chip" disabled={!translation.ready} onClick={() => void translation.start()}>{t('翻译当前页面')}</button>
+          {translation.enabled && <button className="chip" onClick={translation.original}>{t('显示原文')}</button>}
+        </>}
         {rankSources.length ? (
           <a
             className="feature-entry"
@@ -403,11 +434,11 @@ export function DiscoverPage({
         </StatusMessage>
       ) : null}
 
-      {!sitesOnly && (history.loading || history.error || Boolean(history.data?.length)) ? (
+      {!sitesOnly && (history.loading || history.error || visibleHistory.length > 0) ? (
         <section className="section-block">
           <div className="section-header">
             <h2>{t('继续看')}</h2>
-            {(history.data?.length ?? 0) > 1 ? (
+            {visibleHistory.length > 1 ? (
               <div className="shelf-actions history-header-arrows">
                 <button className="chip" onClick={() => moveHistory(-1)} aria-label={t('向前浏览')}>
                   {t('上一页')}
@@ -455,62 +486,51 @@ export function DiscoverPage({
               {history.loading && !history.data?.length ? (
                 <div className="continue-loading-skeleton" role="status" aria-label={t('正在加载')} />
               ) : null}
-              {history.data
-                ?.filter(
-                  ({ entry }) =>
-                    !hiddenHistory.includes(
-                      entry.chapterId
-                        ? chapterIdentityKey({ source: entry.source, workId: entry.workId, chapterId: entry.chapterId })
-                        : workIdentityKey({ source: entry.source, id: entry.workId }),
-                    ),
-                )
-                .map(({ entry, work }) => {
-                  const workHref = '/work/' + [entry.source, entry.workId].map(encodeURIComponent).join('/');
-                  const play = entry.nodeType
-                    ? ['audio', 'video'].includes(entry.nodeType)
-                    : work?.mediaKind === 'video' || work?.mediaKind === 'voice';
-                  const href = entry.chapterId
-                    ? (play ? '/watch/' : '/read/') + [entry.source, entry.workId, entry.chapterId].map(encodeURIComponent).join('/')
-                    : workHref;
-                  const historyKey = entry.chapterId
-                    ? chapterIdentityKey({ source: entry.source, workId: entry.workId, chapterId: entry.chapterId })
-                    : workIdentityKey({ source: entry.source, id: entry.workId });
-                  const progressLabel =
-                    entry.page != null
-                      ? `${entry.page + 1}${entry.pageCount ? '/' + entry.pageCount : ''}P`
-                      : entry.position
-                        ? `${Math.floor(entry.position)}s`
-                        : entry.chapterTitle ?? undefined;
-                  return work ? (
-                    <WorkCard
-                      key={historyKey}
-                      work={work}
-                      navigate={navigate}
-                      cacheScope="cards"
-                      openHref={href}
-                      compact
-                      progressLabel={progressLabel}
-                      onRemove={() => void removeHistory(historyKey)}
-                    />
-                  ) : (
-                    <article className="continue-card" key={historyKey}>
-                      <div className="continue-card-heading">
-                        <a href={href} onClick={(event) => navigateClick(event, navigate, href)}>
-                          {entry.workId}
-                        </a>
-                        <button
-                          className="chip continue-card-remove"
-                          type="button"
-                          onClick={() => void removeHistory(historyKey)}
-                        >
-                          {t('移除')}
-                        </button>
-                      </div>
-                      <p>{entry.chapterTitle ?? entry.chapterId ?? t('作品')}</p>
-                      <small>{progressLabel ?? entry.source}</small>
-                    </article>
-                  );
-                })}
+              {visibleHistory.map(({ entry, work }) => {
+                const workHref = '/work/' + [entry.source, entry.workId].map(encodeURIComponent).join('/');
+                const play = entry.nodeType
+                  ? ['audio', 'video'].includes(entry.nodeType)
+                  : work?.mediaKind === 'video' || work?.mediaKind === 'voice';
+                const href = entry.chapterId
+                  ? (play ? '/watch/' : '/read/') + [entry.source, entry.workId, entry.chapterId].map(encodeURIComponent).join('/')
+                  : workHref;
+                const historyKey = historyScopeKey(entry);
+                const progressLabel =
+                  entry.page != null
+                    ? `${entry.page + 1}${entry.pageCount ? '/' + entry.pageCount : ''}P`
+                    : entry.position
+                      ? `${Math.floor(entry.position)}s`
+                      : entry.chapterTitle ?? undefined;
+                return work ? (
+                  <WorkCard
+                    key={historyKey}
+                    work={work}
+                    navigate={navigate}
+                    cacheScope="cards"
+                    openHref={href}
+                    compact
+                    progressLabel={progressLabel}
+                    onRemove={() => void removeHistory(historyKey, work.title)}
+                  />
+                ) : (
+                  <article className="continue-card" key={historyKey}>
+                    <div className="continue-card-heading">
+                      <a href={href} onClick={(event) => navigateClick(event, navigate, href)}>
+                        {entry.workId}
+                      </a>
+                      <button
+                        className="chip continue-card-remove"
+                        type="button"
+                        onClick={() => void removeHistory(historyKey, entry.workTitle ?? entry.workId)}
+                      >
+                        {t('移除')}
+                      </button>
+                    </div>
+                    <p>{entry.chapterTitle ?? entry.chapterId ?? t('作品')}</p>
+                    <small>{progressLabel ?? entry.source}</small>
+                  </article>
+                );
+              })}
             </div>
             <button
               className="shelf-side shelf-side-end"
@@ -555,7 +575,10 @@ export function DiscoverPage({
           <div className="section-header">
             <h2>{t('作品资料')}</h2>
             {metadataSources.some(
-              (item) => (item.manifest?.capabilities as Record<string, unknown> | undefined)?.metadataSearch === true,
+              (item) => {
+                const caps = item.manifest?.capabilities as Record<string, unknown> | undefined;
+                return item.manifest?.metadataOnly && !item.manifest?.rankingOnly && (caps?.search || caps?.metadataSearch);
+              },
             ) ? (
               <a
                 className="navigation-link"
@@ -675,6 +698,6 @@ export function DiscoverPage({
           </a>
         </>
       ) : null}
-    </>
+    </DiscoveryTranslation.Provider>
   );
 }

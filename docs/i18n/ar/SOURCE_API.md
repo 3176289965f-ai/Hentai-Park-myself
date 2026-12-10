@@ -163,6 +163,8 @@ return { browser: {
 
 ### تعريف الخيارات
 
+يحتفظ العميل بالمفاتيح `siteUserAgent` و`siteRequestHeaders` و`siteCookieImport`. لا تصرّح الإضافات بهذه الإعدادات ولا يمكنها قراءتها عبر `this.config`.
+
 تستخدم `feeds[].options` و`searchFilters` و`settings` الصيغة نفسها:
 
 ```js
@@ -342,6 +344,8 @@ async resolveGameResource(workId, resourceId, channelId) {}
 ### القوائم: `feed` / `search`
 
 استخدم `coverImages` للمنشور الذي لا يملك غلافًا قياسيًا. تقبل `authorSearch` استعلامًا أو رابطًا موثوقًا لصفحة المؤلف.
+
+يمكن أن تضم نتيجة `type: "search"` لقائمة منشئ كاملة الحقل `authorPlaylist: true`. يجب أن يدعم المصدر `videos` وأن يعيد عبر `searchLink` جميع صفحات المنشئ نفسه بترتيب الموقع. يمكن لـ Android حفظ القائمة محليًا.
 
 ```js
 {

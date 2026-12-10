@@ -14,6 +14,8 @@ Activa **Recordar filtros** y aplica la selección para recuperarla al volver a 
 
 En la ficha de una obra de E-Hentai, nhentai, JM o WNACG, pulsa **Seleccionar etiquetas**, elige dos o más y busca obras que las tengan todas. En JM solo se pueden combinar etiquetas normales.
 
+En los ajustes del sitio puedes definir el User-Agent y las cabeceras de las solicitudes HTTPS que el complemento envía al sitio. Introduce las cabeceras como objeto JSON, por ejemplo `{"Accept-Language":"es"}`. Para importar cookies, introduce `name=value; theme=dark`. Al guardar, se combinan con las del dominio de la página de inicio (o del origen declarado si la página de inicio es externa) y se actualizan las del mismo nombre y ruta raíz (`/`). Protege las copias sin cifrar que contengan credenciales o cookies.
+
 ## Sitios compatibles
 
 | Categoría | Sitios / servicios |
@@ -35,6 +37,8 @@ En la ficha de una obra de E-Hentai, nhentai, JM o WNACG, pulsa **Seleccionar et
 | Taberna | Chub AI · Character Tavern · RisuRealm |
 | Recursos de juegos | KUN Galgame · GalgameX · 次元茶馆 |
 | Juegos en línea | itch.io · Gamcore |
+
+En Android, toca el creador en un vídeo de Pornhub para ver su lista completa. Reproducir todo reúne todas las páginas antes de reproducirlas en el orden del sitio. La lista y el progreso se guardan localmente y pueden retomarse desde la página del creador o la biblioteca.
 
 El audio organizado en carpetas utiliza tarjetas en las listas y búsquedas, con un icono de auriculares cuando no hay portada. Al abrir una carpeta se puede explorar su jerarquía. La reproducción unida carga el audio y los subtítulos al seleccionar cada pista; la línea de tiempo completa aparece cuando se conocen todas las duraciones. Puede haber una breve espera entre pistas.
 

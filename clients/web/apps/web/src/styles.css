@@ -500,6 +500,13 @@ html input[type=checkbox],html input[type=radio] { accent-color:var(--control-ac
 .download-grid { display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:12px; }
 .download-grid li { display:flex; flex-wrap:wrap; align-content:start; }
 .album-media-grid figure { min-width:0;margin:0; }
+.album-thumbnail { position: relative; display: grid; aspect-ratio: 1; }
+.album-thumbnail > * { grid-area: 1 / 1; }
+.app-shell .album-thumbnail > .work-preview-button { aspect-ratio: 1; }
+.album-thumbnail > :not(.work-preview-button) { position: relative; pointer-events: none; }
+.album-thumbnail .authorized-image { border-radius: 10px; overflow: hidden; }
+.album-thumbnail .authorized-image img { width: 100%; height: 100%; object-fit: contain; }
+.album-thumbnail .authorized-image button { pointer-events: auto; }
 
 .comic-reader .comic-pages figure[data-half] { direction:ltr; }
 
@@ -836,10 +843,3 @@ html:has(.session-gate), body:has(.session-gate) { min-height: 100%; overflow: h
   .session-gate { min-height: 100svh; padding: 16px; overflow: visible; }
   .session-gate .session-panel, .session-gate:not(:has(.onboarding-steps)) .session-panel, .session-gate:has(form) .session-panel { width: 100%; min-height: 0; max-height: none; aspect-ratio: auto; padding: 28px 24px; }
 }
-
-.work-tag-groups:not(:empty) { display: grid; gap: 12px; margin-block: 16px; }
-.work-tag-group { display: flex; flex-wrap: wrap; gap: 10px; align-items: baseline; }
-.work-tag-group > small { min-inline-size: 72px; font-weight: 600; }
-.work-tag-group > .tag-row { flex: 1 1 14rem; margin: 0; }
-.suggestion-actions { display: flex; align-items: center; gap: 8px; }
-.suggestion-actions > .search-suggestion-item { flex: 1; min-width: 0; }

@@ -161,6 +161,8 @@ return { browser: {
 
 ### Параметры
 
+Ключи `siteUserAgent`, `siteRequestHeaders` и `siteCookieImport` зарезервированы клиентом. Плагины не объявляют эти параметры сайта и не могут читать их через `this.config`.
+
 `feeds[].options`, `searchFilters` и `settings` используют один формат:
 
 ```js
@@ -340,6 +342,8 @@ async resolveGameResource(workId, resourceId, channelId) {}
 ### Списки: `feed` / `search`
 
 Если у публикации нет стандартной обложки, используйте исходные `coverImages`. `authorSearch` принимает запрос или проверенный URL автора.
+
+Результат `type: "search"` для полного списка видео автора может содержать `authorPlaylist: true`. Источник должен поддерживать `videos` и возвращать через `searchLink` все страницы одного автора в порядке сайта. Android может сохранить плейлист локально.
 
 ```js
 {

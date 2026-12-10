@@ -25,6 +25,7 @@ export interface GuardedContextOptions {
   resourceDomains?: string[];
   maxResourceBytes?: number;
   resourceUrls?: Set<string>;
+  captureResponseUrls?: ReadonlySet<string>;
   cookies?: BrowserCookie[];
   storageState?: Awaited<ReturnType<BrowserContext['storageState']>>;
   /** Server-derived per-game profile path; never accepted from a client request. */
@@ -487,7 +488,7 @@ export async function createGuardedContext(options: GuardedContextOptions): Prom
         tunnel
           ? {
               maxBytes: options.maxResourceBytes ?? 32 * 1024 * 1024,
-              captureUrls: options.resourceUrls,
+              captureUrls: options.captureResponseUrls ?? options.resourceUrls,
               response: options.response,
               error: (error) => {
                 lastError = toPluginError(error);

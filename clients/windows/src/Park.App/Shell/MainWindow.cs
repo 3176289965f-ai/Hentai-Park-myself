@@ -12,6 +12,9 @@ using Park.App.Views;
 using Park.Core.Configuration;
 using Park.Core.Localization;
 using Park.Core.Models;
+using Park.Library;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.Storage;
 using Windows.System;
 
 namespace Park.App.Shell;
@@ -19,7 +22,14 @@ namespace Park.App.Shell;
 public sealed class MainWindow : Window
 {
     private readonly WorkItem? _standaloneWork;
-    private readonly Stack<Func<FrameworkElement>> _backStack = new();
+    private readonly FavoriteShelfView _shelf = new();
+    internal DownloadStatus? DownloadFilter { get; set; }
+    internal string? DownloadMediaFilter { get; set; }
+    internal Stack<(long Time, string Key)> SubscriptionPages { get; } = new();
+    private string _primarySectionTag = "discover";
+    private bool _restoringNavigation;
+    private readonly Microsoft.UI.System.ThemeSettings _systemTheme;
+    private readonly Stack<(Func<FrameworkElement> Build, FrameworkElement? View, TabViewItem? Tab)> _backStack = new();
     private Func<FrameworkElement>? _currentPageBuilder;
 
     private Grid _rootGrid = null!;
@@ -33,26 +43,79 @@ public sealed class MainWindow : Window
     private Grid _onboardingOverlay = null!;
     private Grid _lockOverlay = null!;
     private Grid _shutdownOverlay = null!;
+    private Grid? _compactPlayer;
+    private Border? _videoFrame;
 
-    private string _activeSection = "discover";
-    private string? _selectedDomainFilter;
-    private DateTimeOffset? _deactivatedSince;
-    private bool _locked;
+    private static readonly HashSet<MainWindow> OpenWindows = [];
+    private static long? _inactiveSince;
+    private static DispatcherTimer? _lockTimer;
+    private static bool _locked;
+    private static bool _promptOnActivation;
+    private static bool _unlockPromptOpen;
+    private bool _active;
+    internal bool IsActiveWindow => _active;
+    private bool _closing;
     private bool _allowClose;
+    private DataTransferManager? _shareManager;
+    private StorageFile? _shareFile;
+
+    internal async Task ShareFileAsync(string path)
+    {
+        StorageFile file;
+        try { file = await StorageFile.GetFileFromPathAsync(path); }
+        catch (PathTooLongException)
+        {
+            // WinRT 可以逐级打开文件夹，完整下载路径可能超过直接查找的长度限制。
+            var info = new FileInfo(path);
+            var directory = info.Directory!;
+            var folder = await StorageFolder.GetFolderFromPathAsync(directory.Root.FullName);
+            foreach (var name in Path.GetRelativePath(directory.Root.FullName, directory.FullName)
+                                     .Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+                folder = await folder.GetFolderAsync(name);
+            file = await folder.GetFileAsync(info.Name);
+        }
+        ShareFile(file);
+    }
+
+    internal void ShareFile(StorageFile file)
+    {
+        if (!OpenWindows.Contains(this)) return;
+        ClearShareRequest();
+        var hwnd = NativeWindowHelper.GetHwnd(this);
+        _shareManager = DataTransferManagerInterop.GetForWindow(hwnd);
+        _shareFile = file;
+        _shareManager.DataRequested += SupplySharedFile;
+        try { DataTransferManagerInterop.ShowShareUIForWindow(hwnd); }
+        catch { ClearShareRequest(); throw; }
+    }
+
+    private void SupplySharedFile(DataTransferManager sender, DataRequestedEventArgs args)
+    {
+        if (_shareFile is not { } file) return;
+        try
+        {
+            args.Request.Data.Properties.Title = file.Name;
+            args.Request.Data.SetStorageItems([file], true);
+        }
+        finally { ClearShareRequest(); }
+    }
+
+    private void ClearShareRequest()
+    {
+        if (_shareManager is not null) _shareManager.DataRequested -= SupplySharedFile;
+        _shareManager = null;
+        _shareFile = null;
+    }
 
     public MainWindow(WorkItem? standaloneWork = null)
     {
         _standaloneWork = standaloneWork;
         Title = "HentaiPark";
 
-        if (MicaController.IsSupported())
-        {
-            SystemBackdrop = new MicaBackdrop { Kind = MicaKind.BaseAlt };
-        }
-        else if (DesktopAcrylicController.IsSupported())
-        {
-            SystemBackdrop = new DesktopAcrylicBackdrop();
-        }
+        _systemTheme = Microsoft.UI.System.ThemeSettings.CreateForWindowId(AppWindow.Id);
+        ParkTheme.HighContrast = _systemTheme.HighContrast;
+        ParkTheme.Refresh();
+        ApplyBackdrop();
 
         var hwnd = NativeWindowHelper.GetHwnd(this);
         if (AppHost.Instance.Sources.HostWindowHandle == 0)
@@ -62,22 +125,33 @@ public sealed class MainWindow : Window
 
         NativeWindowHelper.ResizeWindow(this, standaloneWork is null ? 1440 : 1180, standaloneWork is null ? 900 : 840);
 
-        _locked = AppSettings.Instance.AppLock;
+        if (OpenWindows.Count == 0) _promptOnActivation = _locked = AppSettings.Instance.AppLock;
         BuildShellLayout();
         ApplySecurityAndTheme();
+        OpenWindows.Add(this);
 
         AppSettings.Instance.Changed += OnSettingsChanged;
-        L.LocaleChanged += RebuildShellOnLocaleOrThemeChange;
+        L.LocaleChanged += RefreshShellLocale;
+        _systemTheme.Changed += OnContrastChanged;
         Activated += OnWindowActivated;
 
         var appWindow = NativeWindowHelper.GetAppWindow(this);
+        appWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Branding", "app.ico"));
+        appWindow.Changed += (_, change) =>
+        {
+            if (change.DidPresenterChange && appWindow.Presenter.Kind != AppWindowPresenterKind.CompactOverlay)
+                RestorePlayerLayout();
+        };
         appWindow.Closing += OnAppWindowClosing;
-    }
-
-    private Func<FrameworkElement> DetailPage(WorkItem work)
-    {
-        var selectedTags = new List<string>();
-        return () => WorkDetailAndReadersViews.CreateWorkDetailView(work, this, CreateCallbacks(), selectedTags);
+        Closed += (_, _) =>
+        {
+            ClearShareRequest();
+            OpenWindows.Remove(this);
+            AppSettings.Instance.Changed -= OnSettingsChanged;
+            L.LocaleChanged -= RefreshShellLocale;
+            _systemTheme.Changed -= OnContrastChanged;
+            if (OpenWindows.Count == 0) StopLockTimer();
+        };
     }
 
     private WorkNavigationCallbacks CreateCallbacks() => new(
@@ -89,7 +163,7 @@ public sealed class MainWindow : Window
             }
             else
             {
-                NavigatePrimary(DetailPage(work));
+                OpenWork(work);
             }
         },
         OpenInNewWindow: work =>
@@ -99,7 +173,7 @@ public sealed class MainWindow : Window
         },
         SearchTagInSource: (sourceKey, keyword, filters) =>
         {
-            NavigatePrimary(() => DiscoverAndSearchViews.CreateSourceBrowseView(sourceKey, keyword, CreateCallbacks(), filters));
+            OpenSource(sourceKey, keyword, filters);
         });
 
     private void BuildShellLayout()
@@ -107,7 +181,7 @@ public sealed class MainWindow : Window
         var c = ParkTheme.Current;
         _rootGrid = new Grid
         {
-            Background = ParkTheme.Brush(c.Surface),
+            Background = c.Surface,
             FlowDirection = L.IsRtl ? FlowDirection.RightToLeft : FlowDirection.LeftToRight,
         };
         _rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(46) });
@@ -118,14 +192,14 @@ public sealed class MainWindow : Window
         ctrlK.Invoked += (_, e) =>
         {
             e.Handled = true;
-            _globalSearchBox.Focus(FocusState.Programmatic);
+            if (!IsGated) _globalSearchBox.Focus(FocusState.Programmatic);
         };
         _rootGrid.KeyboardAccelerators.Add(ctrlK);
 
         var altLeft = new KeyboardAccelerator { Key = VirtualKey.Left, Modifiers = VirtualKeyModifiers.Menu };
         altLeft.Invoked += (_, e) =>
         {
-            if (_backStack.Count > 0)
+            if (!IsGated && _backStack.Count > 0)
             {
                 e.Handled = true;
                 NavigateBack();
@@ -143,20 +217,18 @@ public sealed class MainWindow : Window
         {
             _primaryStageHost = new Border
             {
-                Background = ParkTheme.Brush(c.Workspace),
+                Background = c.Workspace,
                 Padding = new Thickness(0),
             };
             Grid.SetRow(_primaryStageHost, 1);
             _rootGrid.Children.Add(_primaryStageHost);
-            Content = _rootGrid;
-            NativeWindowHelper.ConfigureCustomTitleBar(this, _titleBarDragRegion, c.IsDark);
-            NavigatePrimary(DetailPage(_standaloneWork), recordHistory: false);
-            return;
         }
-
-        _navView = BuildNavigationView(c);
-        Grid.SetRow(_navView, 1);
-        _rootGrid.Children.Add(_navView);
+        else
+        {
+            _navView = BuildNavigationView(c);
+            Grid.SetRow(_navView, 1);
+            _rootGrid.Children.Add(_navView);
+        }
 
         // Overlays: Onboarding (18+ gate), AppLock (Windows Hello), Graceful Shutdown
         _onboardingOverlay = BuildOnboardingOverlay(c);
@@ -175,10 +247,11 @@ public sealed class MainWindow : Window
         NativeWindowHelper.ConfigureCustomTitleBar(this, _titleBarDragRegion, c.IsDark);
 
         RefreshOverlaysVisibility();
-        SelectPrimarySection("discover", domainFilter: null);
+        if (_standaloneWork is null) SelectPrimarySection("discover", domainFilter: null);
+        else NavigatePrimary(() => WorkDetailAndReadersViews.CreateWorkDetailView(_standaloneWork, this, CreateCallbacks()), recordHistory: false);
     }
 
-    private Grid BuildTitleBar(ParkColorScheme c)
+    private Grid BuildTitleBar(ParkBrushScheme c)
     {
         var bar = new Grid
         {
@@ -215,14 +288,14 @@ public sealed class MainWindow : Window
             Width = 22,
             Height = 22,
             CornerRadius = new CornerRadius(6),
-            Background = ParkTheme.Brush(c.Primary),
+            Background = c.Primary,
             Child = new TextBlock
             {
                 Text = "P",
                 FontFamily = ParkTheme.SerifFont,
                 FontSize = 13,
                 FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                Foreground = ParkTheme.Brush(c.OnPrimary),
+                Foreground = c.OnPrimary,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
             },
@@ -233,7 +306,7 @@ public sealed class MainWindow : Window
             FontFamily = ParkTheme.SerifFont,
             FontSize = 16,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            Foreground = ParkTheme.Brush(c.OnSurface),
+            Foreground = c.OnSurface,
             VerticalAlignment = VerticalAlignment.Center,
         });
         Grid.SetColumn(brandRow, 1);
@@ -261,18 +334,18 @@ public sealed class MainWindow : Window
             if (direct is var (srcRec, workId))
             {
                 var stub = new WorkItem(srcRec.Key, workId, workId, string.Empty, string.Empty, false, null, null, null, null, null, string.Empty, srcRec.Manifest.Category, string.Empty, null, string.Empty, string.Empty, srcRec.Manifest.Type, null, [], [], null, []);
-                NavigatePrimary(DetailPage(stub));
+                NavigatePrimary(() => WorkDetailAndReadersViews.CreateWorkDetailView(stub, this, CreateCallbacks()));
                 return;
             }
 
-            NavigatePrimary(() => DiscoverAndSearchViews.CreateAggregateSearchView(q, CreateCallbacks()));
+            SearchAcrossSources(q);
         };
         centerTools.Children.Add(_globalSearchBox);
 
         // Incognito status capsule in titlebar (non-layout-shifting!)
         _incognitoPill = new Border
         {
-            Background = ParkTheme.Brush(c.SecondaryContainer),
+            Background = c.SecondaryContainer,
             CornerRadius = new CornerRadius(14),
             Padding = new Thickness(10, 4, 10, 4),
             Visibility = AppSettings.Instance.Incognito ? Visibility.Visible : Visibility.Collapsed,
@@ -282,13 +355,13 @@ public sealed class MainWindow : Window
                 Spacing = 6,
                 Children =
                 {
-                    new FontIcon { Glyph = "\uED1A", FontSize = 13, Foreground = ParkTheme.Brush(c.OnSecondaryContainer) },
+                    new FontIcon { Glyph = "\uED1A", FontSize = 13, Foreground = c.OnSecondaryContainer },
                     new TextBlock
                     {
                         Text = L.Tr("无痕浏览"),
                         FontSize = 12,
                         FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                        Foreground = ParkTheme.Brush(c.OnSecondaryContainer),
+                        Foreground = c.OnSecondaryContainer,
                     },
                 },
             },
@@ -302,19 +375,76 @@ public sealed class MainWindow : Window
         return bar;
     }
 
-    private NavigationView BuildNavigationView(ParkColorScheme c)
+    private NavigationView BuildNavigationView(ParkBrushScheme c)
     {
         var nav = new NavigationView
         {
             IsBackButtonVisible = NavigationViewBackButtonVisible.Collapsed,
             IsSettingsVisible = false,
             PaneDisplayMode = NavigationViewPaneDisplayMode.Auto,
-            CompactModeThresholdWidth = 640,
+            CompactModeThresholdWidth = 0,
             ExpandedModeThresholdWidth = 840,
             OpenPaneLength = 228,
             Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0, 0, 0, 0)),
         };
 
+        PopulateNavigation(nav);
+
+        void OpenSection(NavigationViewItem? item, bool reenter)
+        {
+            if (_restoringNavigation || item?.Tag is not string tag) return;
+            if (tag == _primarySectionTag && (!reenter || (_backStack.Count == 0 && _workspaceTabs.SelectedIndex <= 0))) return;
+            if (tag.StartsWith("domain:", StringComparison.Ordinal))
+            {
+                SelectPrimarySection("discover", tag[7..]);
+            }
+            else
+            {
+                SelectPrimarySection(tag, null);
+            }
+        }
+        nav.SelectionChanged += (_, args) => OpenSection(args.SelectedItemContainer as NavigationViewItem, false);
+        nav.ItemInvoked += (_, args) => OpenSection(args.InvokedItemContainer as NavigationViewItem, true);
+
+        // Multi-tab workspace inside NavigationView content
+        _workspaceTabs = new TabView
+        {
+            IsAddTabButtonVisible = false,
+            TabWidthMode = TabViewWidthMode.Equal,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Background = c.Workspace,
+        };
+        _workspaceTabs.TabCloseRequested += (_, e) =>
+        {
+            if (_workspaceTabs.TabItems.IndexOf(e.Tab) > 0)
+            {
+                _workspaceTabs.TabItems.Remove(e.Tab);
+            }
+        };
+
+        _primaryStageHost = new Border
+        {
+            Background = c.Workspace,
+            CornerRadius = new CornerRadius(12, 0, 0, 0),
+        };
+
+        var mainTab = new TabViewItem
+        {
+            Header = L.Tr("工作区"),
+            IconSource = new FontIconSource { Glyph = "\uE80F" },
+            IsClosable = false,
+            Content = _primaryStageHost,
+        };
+        _workspaceTabs.TabItems.Add(mainTab);
+        _workspaceTabs.SelectedIndex = 0;
+
+        nav.Content = _workspaceTabs;
+        return nav;
+    }
+
+    private static void PopulateNavigation(NavigationView nav)
+    {
         var discoverItem = new NavigationViewItem
         {
             Content = L.Tr("发现"),
@@ -365,55 +495,14 @@ public sealed class MainWindow : Window
             Tag = "settings",
             Icon = new FontIcon { Glyph = "\uE713" },
         });
+    }
 
-        nav.ItemInvoked += (_, args) =>
-        {
-            var tag = (args.InvokedItemContainer as NavigationViewItem)?.Tag as string ?? "discover";
-            if (tag.StartsWith("domain:", StringComparison.Ordinal))
-            {
-                SelectPrimarySection("discover", tag[7..]);
-            }
-            else
-            {
-                SelectPrimarySection(tag, null);
-            }
-        };
-
-        // Multi-tab workspace inside NavigationView content
-        _workspaceTabs = new TabView
-        {
-            IsAddTabButtonVisible = false,
-            TabWidthMode = TabViewWidthMode.Equal,
-            VerticalAlignment = VerticalAlignment.Stretch,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            Background = ParkTheme.Brush(c.Workspace),
-        };
-        _workspaceTabs.TabCloseRequested += (_, e) =>
-        {
-            if (_workspaceTabs.TabItems.IndexOf(e.Tab) > 0)
-            {
-                _workspaceTabs.TabItems.Remove(e.Tab);
-            }
-        };
-
-        _primaryStageHost = new Border
-        {
-            Background = ParkTheme.Brush(c.Workspace),
-            CornerRadius = new CornerRadius(12, 0, 0, 0),
-        };
-
-        var mainTab = new TabViewItem
-        {
-            Header = L.Tr("工作区"),
-            IconSource = new FontIconSource { Glyph = "\uE80F" },
-            IsClosable = false,
-            Content = _primaryStageHost,
-        };
-        _workspaceTabs.TabItems.Add(mainTab);
-        _workspaceTabs.SelectedIndex = 0;
-
-        nav.Content = _workspaceTabs;
-        return nav;
+    internal void SearchAcrossSources(string keyword, string? category = null, bool metadataOnly = false)
+    {
+        if (category != null && _primaryStageHost.Child is FrameworkElement directory)
+            _currentPageBuilder = () => directory;
+        var results = DiscoverAndSearchViews.CreateAggregateSearchView(keyword, CreateCallbacks(), this, category, metadataOnly);
+        NavigatePrimary(() => results);
     }
 
     public void OpenWorkInTab(WorkItem work, bool selectImmediately)
@@ -421,12 +510,13 @@ public sealed class MainWindow : Window
         var tabContent = WorkDetailAndReadersViews.CreateWorkDetailView(work, this, CreateCallbacks());
         var tab = new TabViewItem
         {
+            Tag = work,
             Header = work.Title.Length > 24 ? work.Title[..24] + "…" : work.Title,
             IconSource = new FontIconSource { Glyph = ParkKit.MediaSemanticGlyph(work.MediaKind) },
             IsClosable = true,
             Content = new Border
             {
-                Background = ParkTheme.Brush(ParkTheme.Current.Workspace),
+                Background = ParkTheme.Current.Workspace,
                 Child = tabContent,
             },
         };
@@ -435,11 +525,28 @@ public sealed class MainWindow : Window
             _workspaceTabs.SelectedItem = tab;
     }
 
-    public void NavigatePrimary(Func<FrameworkElement> pageBuilder, bool recordHistory = true)
+    internal void OpenWork(WorkItem work, FrameworkElement? returnView = null) =>
+        NavigatePrimary(() => WorkDetailAndReadersViews.CreateWorkDetailView(work, this, CreateCallbacks()), recordHistory: true, returnView: returnView);
+
+    internal void OpenSource(string source, string? keyword = null, System.Text.Json.Nodes.JsonObject? filters = null,
+        string? link = null, WorkPage? initialPage = null, string? category = null, FrameworkElement? returnView = null,
+        bool focusSearch = false)
+    {
+        var list = DiscoverAndSearchViews.CreateSourceBrowseView(source, keyword, CreateCallbacks(), this, filters, link, initialPage, category, focusSearch);
+        NavigatePrimary(() => list, recordHistory: true, returnView: returnView);
+    }
+
+    public void NavigatePrimary(Func<FrameworkElement> pageBuilder, bool recordHistory = true) =>
+        NavigatePrimary(pageBuilder, recordHistory, null);
+
+    internal void NavigatePrimary(Func<FrameworkElement> pageBuilder, bool recordHistory, FrameworkElement? returnView)
     {
         if (recordHistory && _currentPageBuilder is not null)
         {
-            _backStack.Push(_currentPageBuilder);
+            var tab = returnView is not null && _workspaceTabs.SelectedIndex > 0 ? _workspaceTabs.SelectedItem as TabViewItem : null;
+            var retained = tab is not null ? _primaryStageHost.Child as FrameworkElement :
+                ReferenceEquals(_primaryStageHost.Child, returnView) ? returnView : null;
+            _backStack.Push((_currentPageBuilder, retained, tab));
         }
         _currentPageBuilder = pageBuilder;
         _primaryStageHost.Child = pageBuilder();
@@ -448,12 +555,19 @@ public sealed class MainWindow : Window
         UpdateBackButtonState();
     }
 
+    internal void OpenSubscriptionSettings() =>
+        NavigatePrimary(() => LibraryAndSettingsViews.CreateSubscriptionsView(this, CreateCallbacks(),
+            LibraryAndSettingsViews.SubscriptionSection.Targets));
+
+    public void NavigateBackFromView() => NavigateBack();
+
     private void NavigateBack()
     {
         if (_backStack.Count == 0) return;
         var prev = _backStack.Pop();
-        _currentPageBuilder = prev;
-        _primaryStageHost.Child = prev();
+        _currentPageBuilder = prev.Build;
+        _primaryStageHost.Child = prev.View ?? prev.Build();
+        if (prev.Tab is not null && _workspaceTabs.TabItems.Contains(prev.Tab)) _workspaceTabs.SelectedItem = prev.Tab;
         UpdateBackButtonState();
     }
 
@@ -466,36 +580,44 @@ public sealed class MainWindow : Window
 
     private void SelectPrimarySection(string section, string? domainFilter)
     {
-        _activeSection = section;
-        _selectedDomainFilter = domainFilter;
+        void OpenHistory(HistoryDomainScope? scope)
+        {
+            var history = new FavoriteShelfView(showHistory: true, historyScope: scope);
+            NavigatePrimary(() => history.Create(CreateCallbacks(), this));
+        }
+        _primarySectionTag = domainFilter is null ? section : "domain:" + domainFilter;
         _backStack.Clear();
 
-        Func<FrameworkElement> builder = section switch
-        {
-            "discover" => () => DiscoverAndSearchViews.CreateDiscoverView(
+        FrameworkElement Discover() => DiscoverAndSearchViews.CreateDiscoverView(
                 domainFilter,
                 CreateCallbacks(),
                 onSelectDomain: d => SelectPrimarySection("discover", d),
-                onOpenSource: src => NavigatePrimary(() => DiscoverAndSearchViews.CreateSourceBrowseView(src.Key, null, CreateCallbacks())),
+                onOpenSource: (src, category) => OpenSource(src.Key, category: category, returnView: _primaryStageHost.Child as FrameworkElement),
                 onOpenRankings: () => NavigatePrimary(() => DiscoverAndSearchViews.CreateRankingsView(CreateCallbacks())),
-                onOpenReverseSearch: () => NavigatePrimary(() => DiscoverAndSearchViews.CreateReverseSearchView(CreateCallbacks()))),
-            "library" => () => LibraryAndSettingsViews.CreateLibraryView(CreateCallbacks()),
-            "downloads" => () => LibraryAndSettingsViews.CreateDownloadsView(CreateCallbacks()),
-            "subscriptions" => () => LibraryAndSettingsViews.CreateSubscriptionsView(CreateCallbacks()),
+                onOpenReverseSearch: () => NavigatePrimary(() => DiscoverAndSearchViews.CreateReverseSearchView(this)),
+                onOpenHistory: OpenHistory,
+                onReferenceSearch: (keyword, category) => SearchAcrossSources(keyword, category, metadataOnly: true),
+                onDomainSearch: (keyword, category) => SearchAcrossSources(keyword, category),
+                onSearchSource: src => OpenSource(src.Key, returnView: _primaryStageHost.Child as FrameworkElement, focusSearch: true));
+        Func<FrameworkElement> builder = section switch
+        {
+            "library" => () => _shelf.Create(CreateCallbacks(), this),
+            "downloads" => () => LibraryAndSettingsViews.CreateDownloadsView(this, CreateCallbacks()),
+            "subscriptions" => () => LibraryAndSettingsViews.CreateSubscriptionsView(this, CreateCallbacks()),
             "sources" => () => LibraryAndSettingsViews.CreateSourceManageView(
-                src => NavigatePrimary(() => DiscoverAndSearchViews.CreateSourceBrowseView(src.Key, null, CreateCallbacks()))),
+                src => OpenSource(src.Key)),
             "settings" => () => LibraryAndSettingsViews.CreateSettingsView(this),
-            _ => () => DiscoverAndSearchViews.CreateDiscoverView(null, CreateCallbacks(), _ => { }, _ => { }, () => { }, () => { }),
+            _ => Discover,
         };
 
         NavigatePrimary(builder, recordHistory: false);
     }
 
-    private Grid BuildOnboardingOverlay(ParkColorScheme c)
+    private Grid BuildOnboardingOverlay(ParkBrushScheme c)
     {
         var overlay = new Grid
         {
-            Background = ParkTheme.Brush(c.Surface),
+            Background = c.Surface,
             Visibility = Visibility.Collapsed,
         };
 
@@ -506,75 +628,117 @@ public sealed class MainWindow : Window
             Padding = new Thickness(36),
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
-            Background = ParkTheme.Brush(c.Card),
+            Background = c.Card,
             CornerRadius = new CornerRadius(20),
-            BorderBrush = ParkTheme.Brush(c.OutlineVariant),
+            BorderBrush = c.OutlineVariant,
             BorderThickness = new Thickness(1),
         };
 
-        // Capsule step progress indicator
-        var steps = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, HorizontalAlignment = HorizontalAlignment.Center };
-        steps.Children.Add(new Border { Width = 28, Height = 6, CornerRadius = new CornerRadius(3), Background = ParkTheme.Brush(c.Primary) });
-        steps.Children.Add(new Border { Width = 10, Height = 6, CornerRadius = new CornerRadius(3), Background = ParkTheme.Brush(c.ContainerHighest) });
-        card.Children.Add(steps);
+        var settings = AppSettings.Instance;
+        var stage = settings.AdultConfirmed ? 1 : 0;
+        var interests = settings.HomeCategories.Count == 0
+            ? settings.DomainOrder.ToHashSet(StringComparer.Ordinal) : settings.HomeCategories.ToHashSet(StringComparer.Ordinal);
+        var appLock = settings.AppLock;
 
-        card.Children.Add(new Border
+        void ShowStage()
         {
-            Width = 56,
-            Height = 56,
-            CornerRadius = new CornerRadius(28),
-            Background = ParkTheme.Brush(c.SecondaryContainer),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Child = new TextBlock
+            card.Children.Clear();
+            card.Children.Add(ParkKit.SerifHeader(stage switch
             {
-                Text = "18+",
-                FontFamily = ParkTheme.SansFont,
-                FontSize = 18,
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                Foreground = ParkTheme.Brush(c.OnSecondaryContainer),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-            },
-        });
-
-        card.Children.Add(new TextBlock
-        {
-            Text = "HentaiPark",
-            FontFamily = ParkTheme.SerifFont,
-            FontSize = 28,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            Foreground = ParkTheme.Brush(c.OnSurface),
-            HorizontalAlignment = HorizontalAlignment.Center,
-        });
-
-        card.Children.Add(new TextBlock
-        {
-            Text = L.Tr("本应用仅面向已满 18 周岁的成年人，请在当地法律允许范围内使用。"),
-            FontFamily = ParkTheme.SansFont,
-            FontSize = 14,
-            Foreground = ParkTheme.Brush(c.OnSurfaceVariant),
-            TextAlignment = TextAlignment.Center,
-            TextWrapping = TextWrapping.Wrap,
-        });
-
-        var confirmBtn = ParkKit.PrimaryButton(L.Tr("我已满 18 周岁并进入"), "\uE73E", () =>
-        {
-            AppSettings.Instance.AdultConfirmed = true;
-            AppSettings.Instance.Onboarded = true;
-            RefreshOverlaysVisibility();
-        });
-        confirmBtn.HorizontalAlignment = HorizontalAlignment.Stretch;
-        card.Children.Add(confirmBtn);
-
-        overlay.Children.Add(card);
+                0 => "HentaiPark",
+                1 => L.Tr("隐私偏好"),
+                _ => L.Tr("感兴趣的分类"),
+            }, 28));
+            if (stage == 0)
+            {
+                card.Children.Add(new TextBlock { Text = L.Tr("本应用仅面向已满 18 周岁的成年人，请在当地法律允许范围内使用。"),
+                    TextWrapping = TextWrapping.Wrap });
+                card.Children.Add(ParkKit.PrimaryButton(L.Tr("我已满 18 周岁并进入"), "\uE73E", () =>
+                {
+                    settings.AdultConfirmed = true;
+                    stage = 1;
+                    ShowStage();
+                }));
+            }
+            else if (stage == 1)
+            {
+                var covers = new CheckBox { Content = L.Tr("模糊封面"), IsChecked = settings.BlurCovers };
+                var capture = new CheckBox { Content = L.Tr("安全屏幕"), IsChecked = settings.SecureScreen };
+                var identity = new CheckBox { Content = L.Tr("应用锁"), IsChecked = appLock };
+                covers.Click += (_, _) => settings.BlurCovers = covers.IsChecked == true;
+                capture.Click += (_, _) => settings.SecureScreen = capture.IsChecked == true;
+                card.Children.Add(covers);
+                card.Children.Add(capture);
+                card.Children.Add(identity);
+                var error = new TextBlock { TextWrapping = TextWrapping.Wrap };
+                card.Children.Add(error);
+                card.Children.Add(ParkKit.PrimaryButton(L.Tr("下一步"), "\uE76C", async () =>
+                {
+                    card.IsHitTestVisible = false;
+                    try
+                    {
+                        if (identity.IsChecked == true && !appLock &&
+                            !await NativeWindowHelper.AuthenticateWindowsHelloAsync(this, L.Tr("验证身份以开启应用锁")))
+                        {
+                            identity.IsChecked = false;
+                            error.Text = L.Tr("未完成：{items}").Replace("{items}", L.Tr("应用锁"));
+                            return;
+                        }
+                        appLock = identity.IsChecked == true;
+                        stage = 2;
+                        ShowStage();
+                    }
+                    finally { card.IsHitTestVisible = true; }
+                }));
+            }
+            else
+            {
+                var error = new TextBlock { TextWrapping = TextWrapping.Wrap };
+                var saving = false;
+                async Task Complete(bool skip)
+                {
+                    if (saving || (!skip && interests.Count == 0)) return;
+                    saving = true;
+                    card.IsHitTestVisible = false;
+                    try
+                    {
+                        settings.AppLock = appLock;
+                        settings.HomeCategories = skip ? [] : settings.DomainOrder.Where(interests.Contains).ToArray();
+                        await settings.FlushAsync();
+                        settings.Onboarded = true;
+                        await settings.FlushAsync();
+                        if (_standaloneWork is null) SelectPrimarySection("discover", null);
+                        RefreshOverlaysVisibility();
+                    }
+                    catch { settings.Onboarded = false; error.Text = L.Tr("保存失败，请重试"); }
+                    finally { saving = false; card.IsHitTestVisible = true; }
+                }
+                var finish = ParkKit.PrimaryButton(L.Tr("完成"), "\uE73E", async () => await Complete(false));
+                finish.IsEnabled = interests.Count > 0;
+                foreach (var id in settings.DomainOrder)
+                {
+                    var choice = new CheckBox { Content = L.DomainDisplayName(id), IsChecked = interests.Contains(id) };
+                    choice.Checked += (_, _) => { interests.Add(id); finish.IsEnabled = true; };
+                    choice.Unchecked += (_, _) => { interests.Remove(id); finish.IsEnabled = interests.Count > 0; };
+                    card.Children.Add(choice);
+                }
+                card.Children.Add(ParkKit.TonalButton(L.Tr("上一步"), onClick: () => { stage = 1; ShowStage(); }));
+                card.Children.Add(ParkKit.TonalButton(L.Tr("跳过"), onClick: async () => await Complete(true)));
+                card.Children.Add(error);
+                card.Children.Add(finish);
+            }
+        }
+        ShowStage();
+        overlay.Children.Add(new ScrollViewer { Content = card, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalContentAlignment = VerticalAlignment.Center, Padding = new Thickness(12) });
         return overlay;
     }
 
-    private Grid BuildLockOverlay(ParkColorScheme c)
+    private Grid BuildLockOverlay(ParkBrushScheme c)
     {
         var overlay = new Grid
         {
-            Background = ParkTheme.Brush(c.Surface),
+            Background = c.Surface,
             Visibility = Visibility.Collapsed,
         };
 
@@ -588,7 +752,7 @@ public sealed class MainWindow : Window
         {
             Glyph = "\uE72E",
             FontSize = 42,
-            Foreground = ParkTheme.Brush(c.Primary),
+            Foreground = c.Primary,
             HorizontalAlignment = HorizontalAlignment.Center,
         });
         panel.Children.Add(new TextBlock
@@ -597,20 +761,11 @@ public sealed class MainWindow : Window
             FontFamily = ParkTheme.SerifFont,
             FontSize = 24,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            Foreground = ParkTheme.Brush(c.OnSurface),
+            Foreground = c.OnSurface,
             HorizontalAlignment = HorizontalAlignment.Center,
         });
 
-        var unlockBtn = ParkKit.PrimaryButton(L.Tr("Windows Hello 解锁"), "\uE928", async () =>
-        {
-            if (await NativeWindowHelper.AuthenticateWindowsHelloAsync(L.Tr("验证身份以解锁 HentaiPark")))
-            {
-                _locked = false;
-                _deactivatedSince = null;
-                RefreshOverlaysVisibility();
-                ApplySecurityAndTheme();
-            }
-        });
+        var unlockBtn = ParkKit.PrimaryButton(L.Tr("Windows Hello 解锁"), "\uE928", async () => await VerifyUnlockAsync());
         unlockBtn.HorizontalAlignment = HorizontalAlignment.Center;
         panel.Children.Add(unlockBtn);
 
@@ -618,11 +773,11 @@ public sealed class MainWindow : Window
         return overlay;
     }
 
-    private static Grid BuildShutdownOverlay(ParkColorScheme c)
+    private static Grid BuildShutdownOverlay(ParkBrushScheme c)
     {
         var overlay = new Grid
         {
-            Background = ParkTheme.Brush(c.Surface),
+            Background = c.Surface,
             Opacity = 0.94,
             Visibility = Visibility.Collapsed,
         };
@@ -638,7 +793,7 @@ public sealed class MainWindow : Window
             Text = L.Tr("正在安全保存数据并关闭运行时…"),
             FontFamily = ParkTheme.SansFont,
             FontSize = 14,
-            Foreground = ParkTheme.Brush(c.OnSurface),
+            Foreground = c.OnSurface,
         });
         overlay.Children.Add(sp);
         return overlay;
@@ -650,6 +805,75 @@ public sealed class MainWindow : Window
         var needsOnboarding = !AppSettings.Instance.AdultConfirmed || !AppSettings.Instance.Onboarded;
         _onboardingOverlay.Visibility = needsOnboarding ? Visibility.Visible : Visibility.Collapsed;
         _lockOverlay.Visibility = (!needsOnboarding && _locked) ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var child in _rootGrid.Children.Take(2))
+            child.Visibility = IsGated ? Visibility.Collapsed : Visibility.Visible;
+        if (_compactPlayer is not null) _compactPlayer.Visibility = IsGated ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    internal void TogglePlayerOverlay(Border frame)
+    {
+        if (IsGated) return;
+        if (_compactPlayer is not null)
+        {
+            NativeWindowHelper.ToggleCompactOverlay(this);
+            RestorePlayerLayout();
+            return;
+        }
+        if (frame.Child is not MediaPlayerElement player || !NativeWindowHelper.ToggleCompactOverlay(this)) return;
+        _videoFrame = frame;
+        frame.Child = null;
+        _compactPlayer = new Grid { Background = new SolidColorBrush(Microsoft.UI.Colors.Black) };
+        _compactPlayer.Children.Add(player);
+        var restore = ParkKit.TonalButton(L.Tr("置顶画中画"), "\uE8A7", onClick: () => TogglePlayerOverlay(frame));
+        restore.HorizontalAlignment = HorizontalAlignment.Right;
+        restore.VerticalAlignment = VerticalAlignment.Top;
+        _compactPlayer.Children.Add(restore);
+        Grid.SetRowSpan(_compactPlayer, 2);
+        _rootGrid.Children.Insert(_rootGrid.Children.IndexOf(_onboardingOverlay), _compactPlayer);
+    }
+
+    private void RestorePlayerLayout()
+    {
+        if (_compactPlayer is not { } layer || _videoFrame is not { } frame) return;
+        var player = layer.Children[0];
+        layer.Children.RemoveAt(0);
+        _rootGrid.Children.Remove(layer);
+        frame.Child = player;
+        _compactPlayer = null;
+        _videoFrame = null;
+    }
+
+    internal bool IsGated => _locked || !AppSettings.Instance.AdultConfirmed || !AppSettings.Instance.Onboarded || _closing;
+
+    private static void StopLockTimer()
+    {
+        _lockTimer?.Stop();
+        _inactiveSince = null;
+    }
+
+    private static void SetLocked(bool value)
+    {
+        StopLockTimer();
+        _promptOnActivation = _locked = value;
+        if (value) DesktopAudio.Pause();
+        foreach (var window in OpenWindows)
+        {
+            window.RefreshOverlaysVisibility();
+            window.ApplySecurityAndTheme();
+        }
+    }
+
+    private async Task VerifyUnlockAsync()
+    {
+        if (!_locked || _unlockPromptOpen || !AppSettings.Instance.Onboarded || !AppSettings.Instance.AdultConfirmed) return;
+        _promptOnActivation = false;
+        _unlockPromptOpen = true;
+        try
+        {
+            if (await NativeWindowHelper.AuthenticateWindowsHelloAsync(this, L.Tr("验证身份以解锁 HentaiPark")) && OpenWindows.Contains(this))
+                SetLocked(false);
+        }
+        finally { _unlockPromptOpen = false; }
     }
 
     private void ApplySecurityAndTheme()
@@ -662,6 +886,22 @@ public sealed class MainWindow : Window
         }
     }
 
+    private void ApplyBackdrop()
+    {
+        SystemBackdrop = !ParkTheme.HighContrast && MicaController.IsSupported()
+            ? new MicaBackdrop { Kind = MicaKind.BaseAlt } : null;
+    }
+
+    private void OnContrastChanged(Microsoft.UI.System.ThemeSettings settings, object args)
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            ParkTheme.HighContrast = _systemTheme.HighContrast;
+            ApplyBackdrop();
+            RefreshWindowTheme();
+        });
+    }
+
     private void OnSettingsChanged(SettingsDomain domain, string key)
     {
         DispatcherQueue.TryEnqueue(() =>
@@ -671,53 +911,138 @@ public sealed class MainWindow : Window
 
             if (key is "secureScreen" or "appLock")
                 ApplySecurityAndTheme();
+            if (key == "appLock" && !AppSettings.Instance.AppLock) SetLocked(false);
+            if (key is "adultConfirmed" or "onboarded") RefreshOverlaysVisibility();
+            if (key == "domainOrder" && _navView?.MenuItems.OfType<NavigationViewItem>()
+                .FirstOrDefault(item => Equals(item.Tag, "discover")) is { } discover)
+            {
+                var items = discover.MenuItems;
+                var order = AppSettings.Instance.DomainOrder;
+                for (var i = 0; i < order.Count; i++)
+                {
+                    var item = items.OfType<NavigationViewItem>().FirstOrDefault(child => Equals(child.Tag, "domain:" + order[i]));
+                    if (item == null || items.IndexOf(item) == i) continue;
+                    items.Remove(item);
+                    items.Insert(i, item);
+                }
+            }
 
             if (key is "themeMode" or "seedColor" or "useSystemAccent")
-                RebuildShellOnLocaleOrThemeChange();
+                RefreshWindowTheme();
         });
     }
 
-    private void RebuildShellOnLocaleOrThemeChange()
+    private void RefreshWindowTheme()
+    {
+        ParkTheme.Refresh();
+        _rootGrid.RequestedTheme = ParkTheme.Current.IsDark ? ElementTheme.Dark : ElementTheme.Light;
+        NativeWindowHelper.ConfigureCustomTitleBar(this, _titleBarDragRegion, ParkTheme.Current.IsDark);
+    }
+
+    private void RefreshShellLocale()
     {
         DispatcherQueue.TryEnqueue(() =>
         {
-            var savedSection = _activeSection;
-            var savedDomain = _selectedDomainFilter;
-            BuildShellLayout();
-            ApplySecurityAndTheme();
+            if (!OpenWindows.Contains(this) || _closing) return;
+            _rootGrid.FlowDirection = L.IsRtl ? FlowDirection.RightToLeft : FlowDirection.LeftToRight;
+            ToolTipService.SetToolTip(_backButton, L.Tr("返回"));
+            _globalSearchBox.PlaceholderText = L.Tr("全局搜索、粘贴链接或输入番号 (Ctrl+K)");
+            ((StackPanel)_incognitoPill.Child).Children.OfType<TextBlock>().Single().Text = L.Tr("无痕浏览");
+
             if (_standaloneWork is null)
-                SelectPrimarySection(savedSection, savedDomain);
+            {
+                var selected = (_navView.SelectedItem as NavigationViewItem)?.Tag as string;
+                var expanded = ((NavigationViewItem)_navView.MenuItems[0]).IsExpanded;
+                _restoringNavigation = true;
+                try
+                {
+                    _navView.MenuItems.Clear();
+                    _navView.FooterMenuItems.Clear();
+                    PopulateNavigation(_navView);
+                    var discover = (NavigationViewItem)_navView.MenuItems[0];
+                    discover.IsExpanded = expanded;
+                    _navView.SelectedItem = _navView.MenuItems.Concat(_navView.FooterMenuItems)
+                        .Concat(discover.MenuItems).OfType<NavigationViewItem>()
+                        .FirstOrDefault(item => Equals(item.Tag, selected));
+                }
+                finally { _restoringNavigation = false; }
+                ((TabViewItem)_workspaceTabs.TabItems[0]).Header = L.Tr("工作区");
+                foreach (var tab in _workspaceTabs.TabItems.OfType<TabViewItem>())
+                    if (tab.Tag is WorkItem work && tab.Content is Border host)
+                        host.Child = WorkDetailAndReadersViews.CreateWorkDetailView(work, this, CreateCallbacks());
+            }
+
+            if (_primaryStageHost.Child is ReaderSurface reader) reader.RefreshLabels?.Invoke();
+            else if (_currentPageBuilder is not null) _primaryStageHost.Child = _currentPageBuilder();
+            if (_compactPlayer?.Children.OfType<Button>().FirstOrDefault() is { } restore)
+                ParkKit.SetTonalButtonLabel(restore, L.Tr("置顶画中画"));
+
+            var c = ParkTheme.Current;
+            RefreshOverlay(ref _onboardingOverlay, BuildOnboardingOverlay(c));
+            RefreshOverlay(ref _lockOverlay, BuildLockOverlay(c));
+            RefreshOverlay(ref _shutdownOverlay, BuildShutdownOverlay(c));
+            RefreshOverlaysVisibility();
         });
+    }
+
+    private void RefreshOverlay(ref Grid current, Grid next)
+    {
+        Grid.SetRowSpan(next, 2);
+        _rootGrid.Children[_rootGrid.Children.IndexOf(current)] = next;
+        current = next;
     }
 
     private void OnWindowActivated(object sender, WindowActivatedEventArgs args)
     {
+        _active = args.WindowActivationState != WindowActivationState.Deactivated;
         if (!AppSettings.Instance.AppLock) return;
-        if (args.WindowActivationState == WindowActivationState.Deactivated)
+        if (_active)
         {
-            _deactivatedSince ??= DateTimeOffset.UtcNow;
+            if (_inactiveSince is long since && Environment.TickCount64 - since >= AppSettings.Instance.AppLockAfter * 1000L)
+                SetLocked(true);
+            StopLockTimer();
+            if (_promptOnActivation)
+                DispatcherQueue.TryEnqueue(async () => { if (_active && _promptOnActivation) await VerifyUnlockAsync(); });
+            return;
         }
-        else if (_deactivatedSince is { } since)
+        if (_locked) return;
+        // 同一消息循环内切换应用窗口不启动离开计时。
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
-            var elapsed = (DateTimeOffset.UtcNow - since).TotalSeconds;
-            _deactivatedSince = null;
-            if (elapsed >= AppSettings.Instance.AppLockAfter)
+            if (OpenWindows.Any(w => w._active) || OpenWindows.Count == 0 || _inactiveSince.HasValue || _locked || !AppSettings.Instance.AppLock) return;
+            _inactiveSince = Environment.TickCount64;
+            if (AppSettings.Instance.AppLockAfter == 0) { SetLocked(true); return; }
+            if (_lockTimer is null)
             {
-                _locked = true;
-                RefreshOverlaysVisibility();
-                ApplySecurityAndTheme();
+                _lockTimer = new DispatcherTimer();
+                _lockTimer.Tick += (_, _) => SetLocked(true);
             }
-        }
+            _lockTimer.Interval = TimeSpan.FromSeconds(AppSettings.Instance.AppLockAfter);
+            _lockTimer.Start();
+        });
     }
 
     private async void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
-        if (_standaloneWork is not null || _allowClose) return;
-
+        if (_allowClose) return;
+        if (OpenWindows.Count > 1)
+        {
+            var next = OpenWindows.First(w => w != this);
+            AppHost.Instance.Sources.HostWindowHandle = NativeWindowHelper.GetHwnd(next);
+            AppHost.Instance.JsEngine.ChangeParent(AppHost.Instance.Sources.HostWindowHandle);
+            return;
+        }
         args.Cancel = true;
+        if (_closing) return;
+        _closing = true;
         if (_shutdownOverlay is not null)
             _shutdownOverlay.Visibility = Visibility.Visible;
 
+        DesktopAudio.Pause();
+        RestorePlayerLayout();
+        // 先卸载页面，令播放进度进入写入队列，再关闭数据库。
+        _primaryStageHost.Child = null;
+        await Task.Yield();
         var ok = await AppHost.Instance.Shutdown.ExitAsync();
         if (ok)
         {
@@ -726,7 +1051,10 @@ public sealed class MainWindow : Window
         }
         else if (_shutdownOverlay is not null)
         {
+            _closing = false;
             _shutdownOverlay.Visibility = Visibility.Collapsed;
+            if (!AppHost.Instance.Shutdown.Detached && _currentPageBuilder is not null)
+                _primaryStageHost.Child = _currentPageBuilder();
         }
     }
 }

@@ -36,6 +36,7 @@ Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
+SetupIconFile={#SourceDir}\Branding\app.ico
 UninstallDisplayIcon={app}\HentaiPark.exe
 #if AppArch == "arm64"
 ArchitecturesAllowed=arm64

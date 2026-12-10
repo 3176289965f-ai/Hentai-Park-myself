@@ -38,7 +38,7 @@ public sealed class AppSettings
                 "themeMode", "seedColor", "useSystemAccent", "language", "refreshRate",
                 "gridColumns", "albumColumns", "albumCollapsed", "desktopScale",
                 "domainOrder", "homeCategories", "homeDimension", "homeMedia",
-                "homeSources", "homeExpandedDomains", "homeHiddenSources",
+                "homeSources", "homeSourceOrder", "homeExpandedDomains", "homeHiddenSources",
             ],
             [SettingsDomain.Reader] =
             [
@@ -161,6 +161,47 @@ public sealed class AppSettings
             return (_values["rememberedFilters"] as JsonObject)?[scope]?.DeepClone() as JsonObject;
     }
 
+    public bool AutoTranslateContent { get => GetBool("autoTranslateContent", false); set => Set("autoTranslateContent", value); }
+    public bool TagDownloadReminders
+    {
+        get => GetBool("tagDownloadReminders", true);
+        set
+        {
+            lock (_lock)
+            {
+                Set("tagDownloadReminders", value);
+                if (value) SetNode("tagDownloadIgnoredSources", new JsonArray());
+            }
+        }
+    }
+
+    public bool ShouldRemindAboutDictionary(string site) =>
+        TagDownloadReminders && !GetStringList("tagDownloadIgnoredSources").Contains(site, StringComparer.Ordinal);
+
+    public void IgnoreDictionaryReminder(string site)
+    {
+        lock (_lock)
+        {
+            var ignored = GetStringList("tagDownloadIgnoredSources");
+            if (ignored.Contains(site, StringComparer.Ordinal)) return;
+            ignored.Add(site);
+            SetNode("tagDownloadIgnoredSources", new JsonArray(ignored.Select(value => JsonValue.Create(value)).ToArray()));
+        }
+    }
+
+    public bool AllowsGameReply(string source) => GetStringList("replyWithoutAsking").Contains(source, StringComparer.Ordinal);
+
+    public void RememberGameReply(string source)
+    {
+        lock (_lock)
+        {
+            var allowed = GetStringList("replyWithoutAsking");
+            if (allowed.Contains(source, StringComparer.Ordinal)) return;
+            allowed.Add(source);
+            SetNode("replyWithoutAsking", new JsonArray(allowed.Select(value => JsonValue.Create(value)).ToArray()));
+        }
+    }
+
     public void RememberFilters(string scope, JsonObject? preset)
     {
         lock (_lock)
@@ -196,10 +237,36 @@ public sealed class AppSettings
         set => Set("language", value);
     }
 
+    public bool LibraryGrid
+    {
+        get => GetString("libraryDisplay", "grid") != "list";
+        set => Set("libraryDisplay", value ? "grid" : "list");
+    }
+
+    public void MarkLibraryChecked() => Set("lastLibraryUpdate", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+
+    public bool HistoryGrid
+    {
+        get => GetString("historyDisplay", "list") == "grid";
+        set => Set("historyDisplay", value ? "grid" : "list");
+    }
+
     public int GridColumns
     {
         get => Math.Clamp(GetInt32("gridColumns", 0), 0, 10);
         set => Set("gridColumns", Math.Clamp(value, 0, 10));
+    }
+
+    public int AlbumColumns
+    {
+        get => Math.Clamp(GetInt32("albumColumns", 3), 1, 6);
+        set => Set("albumColumns", Math.Clamp(value, 1, 6));
+    }
+
+    public bool AlbumCollapsed
+    {
+        get => GetBool("albumCollapsed", false);
+        set => Set("albumCollapsed", value);
     }
 
     public string HomeDimension
@@ -220,9 +287,14 @@ public sealed class AppSettings
         set => Set("readerMode", (int)value);
     }
 
-    public bool ReaderDual
+    public string ReaderDual
     {
-        get => GetBool("readerDual", false);
+        get => GetString("readerDual", GetBool("readerDual", false) ? "always" : "off") switch
+        {
+            "always" => "always",
+            "landscape" => "landscape",
+            _ => "off",
+        };
         set => Set("readerDual", value);
     }
 
@@ -231,6 +303,35 @@ public sealed class AppSettings
         get => GetBool("readerCoverSingle", true);
         set => Set("readerCoverSingle", value);
     }
+
+    public string ReaderBackground
+    {
+        get => GetString("readerBackground", "black");
+        set => Set("readerBackground", value);
+    }
+
+    public bool ReaderShowPageNumber
+    {
+        get => GetBool("readerShowPageNumber", true);
+        set => Set("readerShowPageNumber", value);
+    }
+
+    public bool ReaderGrayscale { get => GetBool("readerGrayscale", false); set => Set("readerGrayscale", value); }
+    public bool ReaderCrop { get => GetBool("readerCrop", false); set => Set("readerCrop", value); }
+    public bool ReaderSplitWide { get => GetBool("readerSplitWide", false); set => Set("readerSplitWide", value); }
+    public bool ReaderInvert { get => GetBool("readerInvert", false); set => Set("readerInvert", value); }
+    public bool TapToPage { get => GetBool("tapToPage", true); set => Set("tapToPage", value); }
+    public bool KeepScreenOn { get => GetBool("keepScreenOn", true); set => Set("keepScreenOn", value); }
+    public int ReaderTapLayout { get => Math.Clamp(GetInt32("readerTapLayout", 0), 0, 5); set => Set("readerTapLayout", Math.Clamp(value, 0, 5)); }
+    public bool ReaderTapInvertH { get => GetBool("readerTapInvertH", false); set => Set("readerTapInvertH", value); }
+    public bool ReaderTapInvertV { get => GetBool("readerTapInvertV", false); set => Set("readerTapInvertV", value); }
+    public bool ReaderAnimate { get => GetBool("readerAnimate", true); set => Set("readerAnimate", value); }
+    public string ReaderOrientation
+    {
+        get => GetString("readerOrientation", "auto") switch { "portrait" => "portrait", "landscape" => "landscape", _ => "auto" };
+        set => Set("readerOrientation", value is "portrait" or "landscape" ? value : "auto");
+    }
+    public double ReaderGap { get => Math.Clamp(GetDouble("readerGap", 0), 0, 100); set => Set("readerGap", Math.Clamp(value, 0, 100)); }
 
     public double ReaderDim
     {
@@ -276,8 +377,14 @@ public sealed class AppSettings
 
     public bool DataSavingMode
     {
-        get => GetBool("dataSavingMode", false);
-        set => Set("dataSavingMode", value);
+        get => DataSavingLevel != "off";
+        set => DataSavingLevel = value ? "standard" : "off";
+    }
+
+    public string DataSavingLevel
+    {
+        get => GetString("dataSavingMode", GetBool("dataSavingMode", false) ? "standard" : "off");
+        set => Set("dataSavingMode", value is "standard" or "super" ? value : "off");
     }
 
     public int DownloadSiteConcurrency
@@ -304,6 +411,12 @@ public sealed class AppSettings
         set => Set("downloadDirectory", value);
     }
 
+    public int PdfPagesPerFile
+    {
+        get => GetInt32("pdfPagesPerFile", 300);
+        set => Set("pdfPagesPerFile", value);
+    }
+
     public bool BlurCovers
     {
         get => GetBool("blurCovers", false);
@@ -321,6 +434,20 @@ public sealed class AppSettings
         get => GetBool("incognito", false);
         set => Set("incognito", value);
     }
+
+    public string LibrarySort { get => GetString("librarySort", "added"); set => Set("librarySort", value); }
+    public bool LibrarySortAsc { get => GetBool("librarySortAsc", false); set => Set("librarySortAsc", value); }
+    public bool LibraryFilterUnread { get => GetBool("libraryFilterUnread", false); set => Set("libraryFilterUnread", value); }
+    public bool LibraryFilterDownloaded { get => GetBool("libraryFilterDownloaded", false); set => Set("libraryFilterDownloaded", value); }
+    public string LibraryFilterKind { get => GetString("libraryFilterKind", "all"); set => Set("libraryFilterKind", value); }
+    public IReadOnlyList<string> LibraryFilterSources
+    {
+        get => GetStringList("libraryFilterSources");
+        set => SetNode("libraryFilterSources", new JsonArray(value.Select(v => JsonValue.Create(v)).ToArray()));
+    }
+    public bool BadgeUnread { get => GetBool("badgeUnread", true); set => Set("badgeUnread", value); }
+    public bool BadgeDownloaded { get => GetBool("badgeDownloaded", true); set => Set("badgeDownloaded", value); }
+    public bool BadgeSource { get => GetBool("badgeSource", true); set => Set("badgeSource", value); }
 
     public bool AppLock
     {
@@ -370,6 +497,58 @@ public sealed class AppSettings
         set => Set("lastAutoBackup", value);
     }
 
+    public int SubscriptionUpdateHours
+    {
+        get => GetInt32("subscriptionUpdateHours", 6);
+        set => Set("subscriptionUpdateHours", Math.Max(0, value));
+    }
+
+    public Task AddBlockedTagAsync(string value)
+    {
+        lock (_lock)
+        {
+            var current = BlockedTags;
+            if (!current.Contains(value, StringComparer.OrdinalIgnoreCase)) BlockedTags = [..current, value];
+            return FlushAsync();
+        }
+    }
+
+    public JsonObject BlockedIdentities(bool authors)
+    {
+        lock (_lock)
+            return _values[authors ? "blockedAuthors" : "blockedWorks"]?.DeepClone() as JsonObject ?? [];
+    }
+
+    public Task BlockIdentityAsync(Park.Core.Models.WorkItem work, string? author = null)
+    {
+        lock (_lock)
+        {
+            var rules = BlockedIdentities(author is not null);
+            if (author is null) rules[work.Uid] = work.Title;
+            else
+            {
+                var identity = work.Source + ":" + author.ToLowerInvariant();
+                var rule = rules[identity] as JsonObject;
+                var works = rule?["works"] as JsonArray;
+                var known = works?.Select(node => node?.GetValue<string>()).OfType<string>().ToHashSet(StringComparer.Ordinal) ?? [];
+                known.Add(work.Uid);
+                rules[identity] = new JsonObject { ["name"] = author, ["works"] = new JsonArray(known.Select(id => JsonValue.Create(id)).ToArray()) };
+            }
+            SetNode(author is null ? "blockedWorks" : "blockedAuthors", rules);
+            return FlushAsync();
+        }
+    }
+
+    public Task UnblockIdentityAsync(bool authors, string identity)
+    {
+        lock (_lock)
+        {
+            var rules = BlockedIdentities(authors);
+            if (rules.Remove(identity)) SetNode(authors ? "blockedAuthors" : "blockedWorks", rules);
+            return FlushAsync();
+        }
+    }
+
     public IReadOnlyList<string> BlockedTags
     {
         get => GetStringList("blockedTags");
@@ -386,7 +565,7 @@ public sealed class AppSettings
         {
             var stored = GetStringList("domainOrder");
             if (stored.Count == 0) return PublicContract.DefaultDomainOrder;
-            var result = stored.Where(d => PublicContract.Categories.Contains(d)).ToList();
+            var result = stored.Where(d => PublicContract.Categories.Contains(d)).Distinct(StringComparer.Ordinal).ToList();
             foreach (var def in PublicContract.DefaultDomainOrder)
             {
                 if (!result.Contains(def)) result.Add(def);
@@ -396,45 +575,77 @@ public sealed class AppSettings
         set => SetNode("domainOrder", new JsonArray(value.Select(v => JsonValue.Create(v)).ToArray()));
     }
 
-    public JsonObject ExportJson()
+    public IReadOnlyList<string> HomeCategories
+    {
+        get => GetStringList("homeCategories");
+        set => SetNode("homeCategories", new JsonArray(value.Select(v => JsonValue.Create(v)).ToArray()));
+    }
+
+    public bool ShowsHomeWorks(string source) => !GetStringList("homeHiddenSources").Contains(source);
+    public bool IsDomainExpanded(string domain) => GetStringList("homeExpandedDomains").Contains(domain);
+    public void ShowHomeWorks(string source, bool visible) => ChangeMembership("homeHiddenSources", source, !visible);
+    public void ExpandDomain(string domain, bool expanded) => ChangeMembership("homeExpandedDomains", domain, expanded);
+
+    private void ChangeMembership(string setting, string key, bool include)
     {
         lock (_lock)
         {
-            var copy = (JsonObject)_values.DeepClone();
-            // Adult confirmation and machine-local download path stay local per DEVELOPMENT.md
-            copy.Remove("adultConfirmed");
-            copy.Remove("onboarded");
-            copy.Remove("downloadDirectory");
-            return copy;
+            var values = GetStringList(setting);
+            if (include == values.Contains(key)) return;
+            if (include) values.Add(key);
+            else values.RemoveAll(item => item == key);
+            SetNode(setting, new JsonArray(values.Select(v => JsonValue.Create(v)).ToArray()));
         }
     }
 
-    public JsonObject PrepareImport(JsonObject incoming)
+    public IReadOnlyList<string> SourceOrder
     {
-        lock (_lock)
-        {
-            var merged = (JsonObject)_values.DeepClone();
-            foreach (var kv in incoming)
-            {
-                if (kv.Key is "adultConfirmed" or "onboarded" or "downloadDirectory")
-                    continue;
-                merged[kv.Key] = kv.Value?.DeepClone();
-            }
-            return merged;
-        }
+        get => GetStringList("homeSourceOrder");
+        set => SetNode("homeSourceOrder", new JsonArray(value.Select(v => JsonValue.Create(v)).ToArray()));
     }
 
-    public async Task FlushAsync(CancellationToken ct = default)
+    private long editRevision;
+    private readonly Dictionary<string,long> edited = new(StringComparer.Ordinal);
+
+    // 延迟写盘、显式刷盘及恢复都在同一队列中，失败不阻止下一次重试。
+    private Task QueueLocked(Func<Task> work)
     {
-        Task pending;
-        JsonObject snapshot;
+        var result=_pendingWrite.ContinueWith(_=>work(),CancellationToken.None,TaskContinuationOptions.None,TaskScheduler.Default).Unwrap();
+        _pendingWrite=result.ContinueWith(_=>{},TaskScheduler.Default);
+        return result;
+    }
+
+    private Task WriteCurrentAsync(CancellationToken ct)
+    {
+        string json;
+        lock (_lock) json=_values.ToJsonString();
+        return AppPaths.WriteTextAtomicAsync(AppPaths.SettingsFile,json,ct);
+    }
+
+    public Task FlushAsync(CancellationToken ct=default)
+    {
+        lock (_lock) return QueueLocked(()=>WriteCurrentAsync(ct));
+    }
+
+    public Task RestoreAsync(Func<Task> restore,CancellationToken ct=default)
+    {
         lock (_lock)
         {
-            pending = _pendingWrite;
-            snapshot = (JsonObject)_values.DeepClone();
+            var start=editRevision;
+            return QueueLocked(async () => {
+                await WriteCurrentAsync(ct).ConfigureAwait(false);
+                await restore().ConfigureAwait(false);
+                var contents=await File.ReadAllTextAsync(AppPaths.SettingsFile,CancellationToken.None).ConfigureAwait(false);
+                var loaded=JsonNode.Parse(contents) as JsonObject ?? throw new JsonException();
+                lock (_lock)
+                {
+                    foreach(var (key,revision) in edited)
+                        if(revision>start) loaded[key]=_values[key]?.DeepClone();
+                    _values=loaded;
+                    FreshInstall=false;
+                }
+            });
         }
-        await pending.ConfigureAwait(false);
-        await AppPaths.WriteTextAtomicAsync(AppPaths.SettingsFile, snapshot.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), ct).ConfigureAwait(false);
     }
 
     public static SettingsDomain? DomainOf(string key)
@@ -453,6 +664,8 @@ public sealed class AppSettings
             return _values[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : fallback;
         }
     }
+
+    public bool AskCategoryOnFavorite => GetBool("askCategoryOnFavorite", false);
 
     private bool GetBool(string key, bool fallback)
     {
@@ -506,26 +719,17 @@ public sealed class AppSettings
     private void SetNode(string key, JsonNode? node)
     {
         SettingsDomain domain;
-        JsonObject snapshot;
         lock (_lock)
         {
             if (JsonNode.DeepEquals(_values[key], node)) return;
             _values[key] = node;
             domain = DomainOf(key) ?? SettingsDomain.Maintenance;
-            snapshot = (JsonObject)_values.DeepClone();
-            _pendingWrite = _pendingWrite.ContinueWith(async _ =>
-            {
-                try
-                {
-                    await AppPaths.WriteTextAtomicAsync(
-                        AppPaths.SettingsFile,
-                        snapshot.ToJsonString(new JsonSerializerOptions { WriteIndented = true })).ConfigureAwait(false);
-                }
-                catch
-                {
-                    // Retained in memory; explicit FlushAsync surfaces failures.
-                }
-            }).Unwrap();
+            edited[key]=++editRevision;
+            _=QueueLocked(async () => {
+                try {await WriteCurrentAsync(CancellationToken.None).ConfigureAwait(false);}
+                catch(IOException) { /* 内存保留编辑；显式刷盘返回实际失败。 */ }
+                catch(UnauthorizedAccessException) { }
+            });
         }
         Changed?.Invoke(domain, key);
     }

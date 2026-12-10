@@ -16,12 +16,12 @@
 | POST | `/api/v1/session/logout` | 撤销当前会话 |
 | POST | `/api/v1/session/lock` | 锁定当前会话（返回 `423 APP_LOCKED` 保护业务接口，不销毁会话 Cookie） |
 | POST | `/api/v1/session/unlock` | 使用独立应用锁 PIN 或实例凭据解除锁定 |
-| POST | `/api/v1/session/app-lock-pin` | 配置、更新或清除 scrypt 哈希存储的独立应用锁 PIN |
+| POST | `/api/v1/session/app-lock-pin` | 用 `{pin, currentPin?}` 设置独立应用锁 PIN，更新或清除已有 PIN 时验证当前凭据，返回 `{configured, requestId}` |
 | POST | `/api/v1/session/activity` | 记录当前标签页的实际用户活动，用于应用锁闲置计时 |
 
 单用户实例不携带用户、租户或角色字段。认证使用 HttpOnly、Secure、SameSite Cookie；URL 不包含 Token、Cookie 或私有验证参数。
 
-`GET /session` 返回 `{sessionId, mode, authenticated, csrfToken?, requestId}`，其中 `sessionId` 是不可用于认证的公开会话标识，实际会话凭据只在 HttpOnly Cookie 中。Server 登录提交 `{token}` 并使用实例的 `AUTH_TOKEN` 验证，成功后轮换会话和 CSRF；业务写请求携带 `Origin`、会话 Cookie 和 `x-csrf-token`。Local 模式限回环 Host，可自动建立会话；启用应用锁后须用实例凭据解锁。退出、会话过期或应用锁闲置超时会撤销该会话的媒体授权并关闭其事件流。Local 默认 HTTP 仅用于可信回环环境；Server 必须使用配置的 HTTPS 来源。
+`GET /session` 返回 `{sessionId, mode, authenticated, locked, hasPin, hasInstanceCredential, csrfToken?, requestId}`，其中 `sessionId` 是不可用于认证的公开会话标识，实际会话凭据只在 HttpOnly Cookie 中。Server 登录提交 `{token}` 并使用实例的 `AUTH_TOKEN` 验证，成功后轮换会话和 CSRF；业务写请求携带 `Origin`、会话 Cookie 和 `x-csrf-token`。Local 模式限回环 Host，可自动建立会话；启用应用锁后可用已配置的独立 PIN 或实例凭据解锁。退出、会话过期或应用锁闲置超时会撤销该会话的媒体授权并关闭其事件流。Local 默认 HTTP 仅用于可信回环环境；Server 必须使用配置的 HTTPS 来源。
 
 ## 2. 发现、搜索和作品
 
@@ -91,6 +91,7 @@
 | GET | `/api/v1/maintenance/storage` | 服务端数据库、已完成下载和自动备份占用统计 |
 | POST | `/api/v1/maintenance/delete-read-downloads` | 将已读章节的服务端下载加入删除队列 |
 | GET | `/api/v1/history` | 历史和继续阅读列表 |
+| DELETE | `/api/v1/history` | 携带 `requestKey`，可按 `scopeKeys` 删除所选记录，或用 `scope: {source?, categories?}` 清空指定范围 |
 | PATCH | `/api/v1/history/:source/:workId/:chapterId` | 写入漫画页码、视频/音声时间点和有效进度 |
 | POST | `/api/v1/history` | 写入作品级历史；`chapterId` 可为空，仍须提供 `requestKey` |
 
@@ -102,13 +103,15 @@
 
 页码以零为起点。进度写入携带章节 `version`；过时版本返回 `CONFLICT`，客户端重读服务端版本后再提交。`history.scope_key` 是 `JSON.stringify([source, workId, chapterId ?? null])`，作品级历史与名为 `__work__` 的真实章节互不冲突。无痕模式不写入历史和进度。
 
+范围清理取站点和内容分区的交集。省略其中一个条件表示该维度不限，空分区数组匹配零条。清空所有历史需显式发送 `all: true`。清理历史保留章节进度、收藏和下载。
+
 ## 5. 下载任务
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/v1/downloads` | 任务列表、进度、错误和分页 |
+| GET | `/api/v1/downloads` | 任务列表、进度、错误和分页。作品卡片可带会话授权的封面；章节的 `lastReadAt`、`chapterSort` 用于在可读下载中定位续读入口。 |
 | POST | `/api/v1/downloads` | 创建任务；body `{source, workId, chapterId, variant?, requestKey}` |
-| POST | `/api/v1/downloads/:id/pause` | 暂停可暂停任务 |
+| POST | `/api/v1/downloads/:id/pause` | 暂停等待中或下载中的任务 |
 | POST | `/api/v1/downloads/:id/resume` | 恢复暂停任务 |
 | POST | `/api/v1/downloads/:id/retry` | 对可重试失败创建新的请求尝试 |
 | POST | `/api/v1/downloads/:id/cancel` | 进入 `cancelling` 并最终变为 `cancelled` |
@@ -222,7 +225,7 @@ legacy参数仅在source-runtime单一适配器转换：metadataDetail接收(id,
 - POST /media/:token/renew按服务器资源身份重新解析并续期，返回token/expiresAt/changed。源写入、锁定和注销撤销旧授权与在途请求；HLS只能读取注册子资源。
 - GET /offline/:taskId及其files/:id仅从已完成本地任务读取，支持HEAD/Range，源停用或断网不重新解析来源。data-transfer支持CBZ导入、CBZ/PDF导出，恢复图像transform后才生成PDF。
 - POST /recordings需source/workId/chapterId、confirmed、durationSeconds(1..3600)、maxBytes(1MiB..2GiB)、requestKey。POST /recordings/:id/stop保留已提交分片并结束；普通直播下载仍拒绝。
-- categories提供名称CRUD/排序/版本；DELETE history按scopeKeys/before/all清理。library/works只读缓存，POST library/check-updates执行真实收藏目录差异检查；recent使用contentUpdatedAt。
+- categories 提供名称 CRUD、排序和版本。DELETE history 按指定记录、时间、站点与分区范围或全部历史清理。library/works 读取缓存。POST library/check-updates 检查收藏目录变化，请求体可传收藏分类 ID `category`，仅检查该分类中的收藏。省略时检查全部收藏。recent 使用 contentUpdatedAt。
 - subscription-events提供带稳定内容身份、关联目标及跳转信息的更新；events/read只接eventIds。目标先normalize，再query/check；基线扫描游标可恢复，账号/设置/插件语义变化重建基线。
 - translate与search/translate仅在启用内容翻译且本次confirmed时向固定翻译服务发送选定文字。tag-packs导入/导出/删除按来源和语言分区，原文与搜索身份不变。
 

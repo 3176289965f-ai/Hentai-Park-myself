@@ -6,6 +6,7 @@ import { t, pluginText } from './i18n.js';
 
 import {usePreferences} from './preferences.js';
 import { browseSession } from './browse-session-cache.js';
+import { navigateClick } from './app/app-context.js';
 
 /** Each displayed source owns its request and cursor, just as an Android feed session does. */
 export function HomeSource({ source, visible, directory, hiddenWorks = false, saving = false, onToggleHidden, navigate, renderItem }: {
@@ -24,9 +25,13 @@ export function HomeSource({ source, visible, directory, hiddenWorks = false, sa
   const session = useMemo(() => browseSession(source,feed,filters),[identity]);
   const snapshot = useSyncExternalStore(session.subscribe,session.getSnapshot);
   const {pages,loading,error} = snapshot;
+  const hasPages = pages.length > 0;
   const canLoad = prefs.ready && !directory && !hiddenWorks && (manifest.capabilities as Record<string,unknown> | undefined)?.feed === true && !!feed;
   const name = pluginText(manifest, String(manifest.name ?? source.source));
   const href = '/source/' + encodeURIComponent(source.source);
+  const albumHref = feed && (manifest.capabilities as Record<string, unknown> | undefined)?.album === true
+    ? '/album/' + encodeURIComponent(source.source) + '?scope=' + encodeURIComponent(JSON.stringify({ feed, options: JSON.parse(filters) }))
+    : undefined;
 
   useEffect(() => {
     const element = root.current;
@@ -38,17 +43,33 @@ export function HomeSource({ source, visible, directory, hiddenWorks = false, sa
     return () => observer.disconnect();
   }, [visible, canLoad, activated]);
 
-  // Navigation replaces views, but successful pages belong to the shared source session.
-  useEffect(() => { if (activated && visible && canLoad && !error) void session.load(); if ((!visible || !canLoad) && session.getSnapshot().loading) session.pause(); }, [activated,visible,canLoad,session,snapshot,error]);
+  useEffect(() => {
+    if (activated && visible && canLoad) return session.retainVisibleShelf();
+    if (!visible || !canLoad) session.pauseIfHidden();
+  }, [activated, visible, canLoad, session]);
+  useEffect(() => {
+    if (activated && visible && canLoad && !error) void session.load();
+  }, [activated, visible, canLoad, session, snapshot, error]);
   useLayoutEffect(() => {
     if (!visible || !canLoad) return;
-    const track = root.current?.querySelector<HTMLElement>('.shelf-track');
+    const track = root.current?.querySelector<HTMLElement>('.shelf-carousel:not(.home-skeleton-carousel) .shelf-track');
     if (!track) return;
-    track.scrollLeft = session.scrollLeft;
+    const key = JSON.stringify([source.source, feed, filters]);
+    const saved = window.history.state?.hpShelfOffsets?.[key];
+    track.scrollLeft = Number.isFinite(saved) ? saved : session.scrollLeft;
     const save = () => { if (track.isConnected && track.getClientRects().length) session.scrollLeft = track.scrollLeft; };
+    const saveEntry = () => {
+      if (!track.getClientRects().length) return;
+      const state = window.history.state ?? {};
+      window.history.replaceState({...state, hpShelfOffsets: {...state.hpShelfOffsets, [key]: track.scrollLeft}}, '');
+    };
     track.addEventListener('scroll',save,{passive:true});
-    return () => { track.removeEventListener('scroll',save); };
-  }, [session,pages.length,visible,canLoad]);
+    window.addEventListener('hp:before-navigate',saveEntry);
+    return () => {
+      track.removeEventListener('scroll',save);
+      window.removeEventListener('hp:before-navigate',saveEntry);
+    };
+  }, [session,hasPages,visible,canLoad,source.source,feed,filters]);
 
   const items: ApiWork[] = [];
   const seen = new Set<string>();
@@ -65,7 +86,9 @@ export function HomeSource({ source, visible, directory, hiddenWorks = false, sa
   const loadNext = useCallback(() => { if (nextCursor) void session.load(true); }, [nextCursor,session]);
   if(directory)return <a className="source-directory-card" href={href} hidden={!visible} onClick={event=>{if(event.button===0&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&!event.altKey){event.preventDefault();navigate(href);}}}><span>{name}</span><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="m9 5 7 7-7 7"/></svg></a>;
   return <section ref={root} hidden={!visible} className="source-shelves" data-home-source={source.source} aria-busy={loading}>
-    <div className="section-header source-heading"><h2><a href={href} onClick={event => {if(event.button===0&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&!event.altKey){event.preventDefault();navigate(href);}}}>{name}</a></h2><div className="source-heading-actions">{!directory && (manifest.capabilities as Record<string,unknown> | undefined)?.feed === true && onToggleHidden ? <button className="source-visibility" disabled={saving} aria-pressed={hiddenWorks} aria-label={t(hiddenWorks ? '显示该站点的作品并自动加载' : '隐藏该站点的作品并停止自动加载')} title={t(hiddenWorks ? '显示该站点的作品并自动加载' : '隐藏该站点的作品并停止自动加载')} onClick={onToggleHidden}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>{hiddenWorks?<path d="m3 3 18 18"/>:null}</svg></button>:null}<a href={href} onClick={event => {if(event.button===0&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&!event.altKey){event.preventDefault();navigate(href);}}}>{t('进入站点')}</a></div></div>
+    <div className="section-header source-heading"><h2><a href={href} onClick={event => {if(event.button===0&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&!event.altKey){event.preventDefault();navigate(href);}}}>{name}</a></h2><div className="source-heading-actions">
+      {albumHref && <a href={albumHref} onClick={event => navigateClick(event, navigate, albumHref)}>{t('打开相册')}</a>}
+      {!directory && (manifest.capabilities as Record<string,unknown> | undefined)?.feed === true && onToggleHidden ? <button className="source-visibility" disabled={saving} aria-pressed={hiddenWorks} aria-label={t(hiddenWorks ? '显示该站点的作品并自动加载' : '隐藏该站点的作品并停止自动加载')} title={t(hiddenWorks ? '显示该站点的作品并自动加载' : '隐藏该站点的作品并停止自动加载')} onClick={onToggleHidden}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>{hiddenWorks?<path d="m3 3 18 18"/>:null}</svg></button>:null}<a href={href} onClick={event => {if(event.button===0&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&!event.altKey){event.preventDefault();navigate(href);}}}>{t('进入站点')}</a></div></div>
     {canLoad ? <>
       {pages.length ? <ContentShelf shelf={shelf} heading={false} local navigate={navigate} renderItem={renderItem} onReachEnd={visible && nextCursor && !loading && !error ? loadNext : undefined} /> : null}
       {!pages.length && (!activated || loading) ? <HomeShelfSkeleton mediaKind={manifest.isPlayable === true ? 'video' : manifest.type === 'article' ? 'article' : 'comic'} /> : null}

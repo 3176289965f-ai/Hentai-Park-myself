@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import crypto from 'node:crypto';
-import https from 'node:https';
+import {networkRequest, inDomains, declaredDomains} from './network.mjs';
+export const auditDomains = Symbol('auditDomains');
+const sourceDomains = new Map();
 import { fileURLToPath } from 'node:url';
 import { DOMParser } from 'linkedom';
 import { Cookie, CookieJar, domainMatch } from 'tough-cookie';
@@ -42,71 +44,28 @@ export function diagnosticMessage(value) {
 const native = {
   async request(o) {
     const jar = cookieJar(o.source);
-    let url = new URL(o.url), method = o.method || 'GET';
-    let bodyData = o.bodyBase64 === undefined ? o.body : Buffer.from(o.bodyBase64, 'base64');
-    const headers = new Headers({'User-Agent': UA, ...o.headers});
-    const signal = AbortSignal.timeout(o.timeout || 30000);
+    const url = new URL(o.url);
+    const domains = sourceDomains.get(o.source);
+    if (o.mode === 'browser') {
+      const page = new URL(o.origin || url);
+      if (o.bodyBase64 != null || o.followRedirects === false || !inDomains(page.hostname, domains) ||
+          !inDomains(url.hostname, domains) || page.username || page.password ||
+          page.protocol !== url.protocol || page.port !== url.port) {
+        throw {code: 'CONFIG', message: '浏览器请求超出源站范围'};
+      }
+    }
+    if (o.connectAddress != null && (!inDomains(url.hostname, domains) || o.mode === 'browser'))
+      throw {code:'CONFIG',message:'指定地址必须属于源站原生 HTTPS 请求'};
     let res;
     try {
-      for (let hop = 0; ; hop++) {
-        const requestHeaders = new Headers(headers);
-        if (!requestHeaders.has('cookie')) {
-          const cookie = jar.getCookieStringSync(url.href);
-          if (cookie) requestHeaders.set('cookie', cookie);
-        }
-        const options = {method, headers: requestHeaders, body: bodyData, redirect: 'manual', signal};
-        if (o.connectAddress && url.hostname === new URL(o.url).hostname) {
-          // 保留目标主机名、SNI 与证书校验；跨主机跳转不能复用指定 IP。
-          res = await new Promise((resolve, reject) => {
-            const request = https.request(url, {
-              method, headers: Object.fromEntries(requestHeaders), signal,
-              lookup: (_host, opts, callback) => callback(null, opts.all ? [{address: o.connectAddress, family: 4}] : o.connectAddress, 4),
-            }, response => {
-              const chunks = [];
-              response.on('data', chunk => chunks.push(chunk));
-              response.on('error', reject);
-              response.on('end', () => {
-                try {
-                  const empty = method === 'HEAD' || [204, 205, 304].includes(response.statusCode);
-                  const responseHeaders = new Headers();
-                  for (const [key, value] of Object.entries(response.headers)) {
-                    for (const entry of Array.isArray(value) ? value : [value]) {
-                      if (entry !== undefined) responseHeaders.append(key, entry);
-                    }
-                  }
-                  const result = new Response(empty ? null : Buffer.concat(chunks), {status: response.statusCode, headers: responseHeaders});
-                  Object.defineProperty(result, 'url', {value: url.href});
-                  resolve(result);
-                } catch (error) { reject(error); }
-              });
-            });
-            request.on('error', reject);
-            request.end(bodyData);
-          });
-        } else res = await fetch(url, options);
-        for (const cookie of res.headers.getSetCookie()) {
-          jar.setCookieSync(cookie, url.href, {ignoreError: true});
-        }
-        const location = res.headers.get('location');
-        if (o.followRedirects === false || ![301, 302, 303, 307, 308].includes(res.status) || !location) break;
-        await res.body?.cancel();
-        if (hop >= 19) throw new Error('Too many redirects');
-        const next = new URL(location, url);
-        // 与应用一致允许 HTTP 跳转，只禁止 HTTPS 降级及非 HTTP 地址。
-        if (!['http:', 'https:'].includes(next.protocol) ||
-            (url.protocol === 'https:' && next.protocol !== 'https:') ||
-            next.username || next.password) throw new Error('Invalid redirect');
-        if (next.origin !== url.origin) {
-          for (const key of ['cookie', 'authorization', 'proxy-authorization', 'host']) headers.delete(key);
-        }
-        if ((res.status === 303 && method !== 'HEAD') || ([301, 302].includes(res.status) && method === 'POST')) {
-          method = 'GET'; bodyData = undefined;
-          for (const key of ['content-length', 'content-type', 'content-encoding', 'content-language', 'content-location']) headers.delete(key);
-        }
-        url = next;
-      }
+      res = await networkRequest(url, {
+        method: o.method, body: o.bodyBase64 === undefined ? o.body : Buffer.from(o.bodyBase64,'base64'),
+        headers: {'User-Agent':UA, ...o.headers}, signal:AbortSignal.timeout(o.timeout || 30000),
+        jar, credentialDomains:domains, connectAddress:o.connectAddress, followRedirects:o.followRedirects,
+        domains:o[auditDomains] ?? (o.mode === 'browser' ? domains ?? [] : undefined),
+      });
     } catch (err) {
-      throw {code: 'NETWORK', message: `${o.url}: ${err.cause?.code || err.message}`};
+      throw {code:err.code === 'BLOCKED' ? 'BLOCKED' : 'NETWORK',message:'站点请求失败'};
     }
     const outHeaders = {};
     res.headers.forEach((v, k) => (outHeaders[k] = v));
@@ -228,7 +187,10 @@ export async function loadSource(file, state = {}) {
   vm.runInThisContext(code, { filename: file });
   const def = Park.__pending;
   if (!def || typeof def.key !== 'string' || !def.key) throw new Error('插件未注册有效定义');
+  // setup 可以调用插件的 init；初始化网络也须使用同一源的权限。
+  sourceDomains.set(def.key, declaredDomains(def));
   const manifest = await Park.setup(def.key, state);
+  sourceDomains.set(def.key, declaredDomains(manifest));
   const call = async (method, ...args) => {
     const res = await Park.invoke(def.key, method, args);
     if (!res.ok) {
@@ -243,7 +205,7 @@ export async function loadSource(file, state = {}) {
 
 /** Downloads raw bytes to check that an image URL is actually served. */
 export async function probeImage(url, headers = {}) {
-  const res = await fetch(url, { headers: { 'User-Agent': UA, ...headers }, signal: AbortSignal.timeout(30000) });
+  const res = await networkRequest(url, {resource:true, headers:{'User-Agent':UA,...headers}});
   const buf = Buffer.from(await res.arrayBuffer());
   return { status: res.status, bytes: buf.length, type: res.headers.get('content-type'), head: buf.subarray(0, 4).toString('hex') };
 }

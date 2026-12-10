@@ -1,3 +1,4 @@
+import vocabulary from './block-vocabulary.json' with { type: 'json' };
 import { blockPresets } from './block-presets.js';
 
 export type BlockableWork = {
@@ -29,21 +30,7 @@ const strings = (value: unknown) =>
 const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** Confirmed synonym groups synchronized with lib/core/block_rule.dart. */
-const SYNONYM_GROUPS: readonly (readonly string[])[] = [
-  ['incest', '乱伦', '亂倫', '近親相姦', '近亲相奸'],
-  ['netorare', 'ntr', '寝取られ', '牛头人', '牛頭人'],
-  ['futanari', 'futa', '扶她', '扶他', 'ふたなり', 'フタナリ'],
-  ['yuri', '百合', 'ユリ'],
-  ['lesbian', '女同', 'レズ', '蕾丝', '蕾絲'],
-  ['yaoi', '耽美', 'やおい'],
-  ['gay', '男同', 'ホモ'],
-  ['furry', '福瑞'],
-  ['kemono', '兽人', '獸人', 'ケモノ'],
-  ['guro', 'グロ'],
-  ['ryona', 'リョナ'],
-  ['lolicon', 'loli', '萝莉', '蘿莉', 'ロリ'],
-  ['shotacon', 'shota', '正太', 'ショタ'],
-];
+const SYNONYM_GROUPS = vocabulary.aliases;
 
 const KNOWN_NAMESPACES = new Set([
   'artist',

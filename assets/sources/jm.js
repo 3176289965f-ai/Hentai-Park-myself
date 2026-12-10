@@ -19,13 +19,17 @@ Park.register({
   },
   key: 'jm',
   name: '禁漫天堂',
-  version: '0.0.13', minAppVersion: '0.9.2',
+  version: '0.0.14', minAppVersion: '0.9.2',
   type: 'comic',
   category: 'doujin',
   color: '#F7841E',
   icon: 'https://18comic.vip/favicon.ico',
   description: '中文本子与韩漫资源丰富，支持连载分话、自动切换线路与图片还原',
   homepage: 'https://18comic.vip',
+  domains: [
+    '18comic.vip', 'www.cdnhjk.net', 'www.cdngwc.cc', 'www.cdngwc.net',
+    'www.cdngwc.club', 'www.cdnutc.me', 'www.cdnutc.cc', 'www.cdnutc.club',
+  ],
   language: 'zh',
   linkPatterns: [
     '(?:18comic|jmcomic|jm-?comic|18-comic)[\\w.-]*\\.\\w+/(?:album|photo)s?/(\\d{3,9})',
@@ -34,8 +38,7 @@ Park.register({
   idPattern: '^(?:[Jj][Mm])?(\\d{3,9})$',
   idExample: 'JM350234',
   imageHeaders: {
-    'X-Requested-With': 'com.example.app',
-    Referer: 'https://localhost/',
+    Referer: 'https://18comic.vip/',
   },
 
   settings: [
@@ -165,12 +168,15 @@ Park.register({
     'https://rup4a04-c01.tos-ap-southeast-1.bytepluses.com/newsvr-2025.txt',
     'https://rup4a04-c03.tos-cn-beijing.bytepluses.com.cn/newsvr-2025.txt',
   ],
-  FALLBACK_DOMAINS: ['www.cdnhjk.net', 'www.cdngwc.cc', 'www.cdngwc.net', 'www.cdngwc.club', 'www.cdnutc.me'],
   FALLBACK_IMAGE_HOST: 'https://cdn-msp.jmapinodeudzn.net',
   UA: 'Mozilla/5.0 (Linux; Android 10; K; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/130.0.0.0 Mobile Safari/537.36',
 
   async init() {
-    this.domains = this.store.get('domains') || this.FALLBACK_DOMAINS.slice();
+    const hosts = this.domains.filter(host => host !== '18comic.vip');
+    this.apiHosts = hosts;
+    const cached = this.store.get('domains') || [];
+    this.routes = cached.filter(host => hosts.includes(host));
+    if (!this.routes.length) this.routes = hosts.slice();
     this.imageHost = this.store.get('imageHost') || this.FALLBACK_IMAGE_HOST;
     this.preferred = 0;
     const lastRefresh = this.store.get('domainsAt', 0);
@@ -196,17 +202,18 @@ Park.register({
         if (!res.ok) continue;
         const body = String(res.body).replace(/^[^\x00-\x7f]+/, '');
         const json = await this.decrypt(body, this.DOMAIN_SECRET);
-        if (Array.isArray(json.Server) && json.Server.length) {
-          this.domains = json.Server.slice(0, 6);
-          this.store.set('domains', this.domains);
+        const routes = Array.isArray(json.Server) ? json.Server.filter(host => this.apiHosts.includes(host)) : [];
+        if (routes.length) {
+          this.routes = [...new Set(routes)].slice(0, 6);
+          this.store.set('domains', this.routes);
           this.store.set('domainsAt', Date.now());
-          return this.domains;
+          return this.routes;
         }
       } catch (e) {
         /* try next server */
       }
     }
-    return this.domains;
+    return this.routes;
   },
 
   async refreshImageHost() {
@@ -214,7 +221,7 @@ Park.register({
     if (automatic && (!this.config.apiDomain || this.config.apiDomain === 'auto')) await this.ensureRoute();
     const stream = automatic ? this.selectedStream || '1' : this.config.imageStream;
     const setting = await this.api('/setting', { app_img_shunt: stream, express: '' });
-    if (setting && setting.img_host) {
+    if (this.validImageHost(setting?.img_host)) {
       this.imageHost = String(setting.img_host).replace(/\/$/, '');
       this.store.set('imageHost', this.imageHost);
       const route = this.store.get('route');
@@ -223,7 +230,7 @@ Park.register({
   },
 
   async routeFingerprint() {
-    const host = this.store.get('route')?.host || this.domains[0];
+    const host = this.store.get('route')?.host || this.routes[0];
     try {
       const response = await this.http.get(`https://${host}/cdn-cgi/trace`, { mode: 'native', timeout: 4000 });
       const ip = response.ok && String(response.body).match(/^ip=([0-9a-fA-F:.]+)$/m)?.[1];
@@ -236,8 +243,8 @@ Park.register({
     this.routePending = (async () => {
       const fingerprint = await this.routeFingerprint();
       const previous = this.store.get('route');
-      let signature = `${this.domains.join('|')}:${this.config.imageStream || 'auto'}`;
-      const reusable = fingerprint && previous?.fingerprint === fingerprint && previous.signature === signature && this.domains.includes(previous.host);
+      let signature = `${this.routes.join('|')}:${this.config.imageStream || 'auto'}`;
+      const reusable = fingerprint && previous?.fingerprint === fingerprint && previous.signature === signature && this.routes.includes(previous.host);
       let route = previous;
       if (!reusable) {
         let selected;
@@ -245,15 +252,15 @@ Park.register({
           selected = await this.probeRoutes();
         } catch (error) {
           if (error?.code !== 'NETWORK') throw error;
-          const before = this.domains.join('|');
+          const before = this.routes.join('|');
           await this.refreshDomains();
-          if (!this.domains.length || this.domains.join('|') === before) throw error;
+          if (!this.routes.length || this.routes.join('|') === before) throw error;
           selected = await this.probeRoutes();
-          signature = `${this.domains.join('|')}:${this.config.imageStream || 'auto'}`;
+          signature = `${this.routes.join('|')}:${this.config.imageStream || 'auto'}`;
         }
         route = { ...selected, fingerprint, signature };
       }
-      this.preferred = this.domains.indexOf(route.host);
+      this.preferred = this.routes.indexOf(route.host);
       this.selectedStream = route.stream;
       if (route.imageHost) { this.imageHost = route.imageHost; this.store.set('imageHost', route.imageHost); }
       this.store.set('route', route);
@@ -265,31 +272,48 @@ Park.register({
     try { return await this.routePending; } finally { this.routePending = null; }
   },
 
+  validImageHost(value) {
+    return typeof value === 'string' && /^https:\/\/[a-z0-9.-]+\/?$/i.test(value);
+  },
+
+  async catalogSample(host) {
+    const sample = await this.requestApi(host, '/categories/filter', { page: 1, order: '', c: '0', o: 'mr' });
+    const rows = sample?.content ?? sample?.list;
+    if (!Array.isArray(rows)) throw Park.error('PARSE', '站点返回了无效结果');
+    return rows;
+  },
+
   async probeRoutes() {
     const stream = this.config.imageStream && this.config.imageStream !== 'auto' ? this.config.imageStream : '1';
-    const candidates = (await Promise.all(this.domains.map(async host => {
+    const probes = await Promise.allSettled(this.routes.map(async host => {
       const start = Date.now();
-      try {
-        const setting = await this.requestApi(host, '/setting', { app_img_shunt: stream, express: '' });
-        if (!setting || !/^https:\/\//.test(String(setting.img_host))) return null;
-        return { host, setting, ms: Date.now() - start };
-      } catch (_) { return null; }
-    }))).filter(Boolean);
+      const setting = await this.requestApi(host, '/setting', { app_img_shunt: stream, express: '' });
+      const imageHost = this.validImageHost(setting?.img_host) ? setting.img_host : undefined;
+      // 部分响应只提供应用版本与地区。此时用业务结果验证 API 线路。
+      const sample = imageHost ? undefined : await this.catalogSample(host);
+      return { host, setting, imageHost, sample, ms: Date.now() - start };
+    }));
+    const candidates = probes.filter(result => result.status === 'fulfilled').map(result => result.value);
     candidates.sort((a, b) => {
       const mainland = x => x.setting?.is_cn === 1 && x.setting?.cn_base_url === `https://${x.host}` ? 0 : 1;
       return mainland(a) - mainland(b) || a.ms - b.ms;
     });
     const best = candidates[0];
-    if (!best) throw Park.error('NETWORK', '所有禁漫线路均不可用');
-    let selected = { stream, imageHost: best.setting?.img_host };
+    if (!best) {
+      const denied = probes.find(result => result.status === 'rejected' &&
+        ['LOGIN_REQUIRED', 'HTTP'].includes(result.reason?.code));
+      if (denied) throw denied.reason;
+      throw Park.error('NETWORK', '所有禁漫线路均不可用');
+    }
+    let selected = { stream, imageHost: best.imageHost };
     if (!this.config.imageStream || this.config.imageStream === 'auto') {
-      const sample = await this.requestApi(best.host, '/categories/filter', { page: 1, order: '', c: '0', o: 'mr' }).catch(() => null);
-      const sampleId = (sample?.content || sample?.list || [])[0]?.id;
+      const sample = best.sample ?? await this.catalogSample(best.host).catch(() => []);
+      const sampleId = sample[0]?.id;
       const images = (await Promise.all(['1', '2', '3', '4'].map(async value => {
         try {
           if (!/^\d+$/.test(String(sampleId))) return null;
           const setting = await this.requestApi(best.host, '/setting', { app_img_shunt: value, express: '' });
-          if (!/^https:\/\//.test(String(setting?.img_host))) return null;
+          if (!this.validImageHost(setting?.img_host)) return null;
           const start = Date.now();
           const response = await this.http.get(`${String(setting.img_host).replace(/\/$/, '')}/media/albums/${sampleId}_3x4.jpg`, {
             mode: 'native', timeout: 6000, responseType: 'base64', headers: { Range: 'bytes=0-1023' },
@@ -310,7 +334,10 @@ Park.register({
     const res = await this.http.request({ url: `https://${domain}${path}`, method: form ? 'POST' : 'GET', params, form, headers, timeout: 8000, mode: 'native' });
     if (res.status >= 500 || res.status === 403) throw Park.error('NETWORK', '所有禁漫线路均不可用');
     const json = res.json();
-    if (res.status === 401) throw Park.error('LOGIN_REQUIRED', json.errorMsg || '需要登录');
+    if (res.status === 401) throw Park.error('LOGIN_REQUIRED', '需要登录');
+    if (json.code === 401) throw Park.error('HTTP', '禁漫线路 {value0} 异常（HTTP {value1}）', {
+      params: { value0: domain, value1: '401' },
+    });
     if (json.code !== undefined && json.code !== 200) {
       const msg = json.errorMsg || json.message || `code ${json.code}`;
       if (/不存在|not found|找不到/i.test(msg)) throw Park.error('NOT_FOUND', msg);
@@ -321,9 +348,9 @@ Park.register({
 
   domainOrder() {
     const fixed = this.config.apiDomain;
-    if (fixed !== undefined && fixed !== 'auto' && this.domains[Number(fixed)]) return [Number(fixed)];
+    if (fixed !== undefined && fixed !== 'auto' && this.routes[Number(fixed)]) return [Number(fixed)];
     const order = [];
-    for (let i = 0; i < this.domains.length; i++) order.push((this.preferred + i) % this.domains.length);
+    for (let i = 0; i < this.routes.length; i++) order.push((this.preferred + i) % this.routes.length);
     return order;
   },
 
@@ -348,7 +375,7 @@ Park.register({
     let refreshed = false;
     while (true) {
       for (const index of this.domainOrder()) {
-        const domain = this.domains[index];
+        const domain = this.routes[index];
         try {
           const data = await this.requestApi(domain, path, params, form);
           this.preferred = index;
@@ -363,9 +390,9 @@ Park.register({
       // 线路可能在缓存到期前轮换，全部失败后刷新一次再重试。
       if (refreshed) break;
       refreshed = true;
-      const before = this.domains.join('|');
+      const before = this.routes.join('|');
       try { await this.refreshDomains(); } catch (_) {}
-      if (!this.domains.length || this.domains.join('|') === before) break;
+      if (!this.routes.length || this.routes.join('|') === before) break;
     }
     throw lastError || Park.error('NETWORK', '所有禁漫线路均不可用');
   },

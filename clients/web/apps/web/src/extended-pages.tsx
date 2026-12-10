@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { confirmAction, showToast } from '@hentai-park/design-system';
-import { api, request, type MediaTokenRequest } from './api.js';
+import { api, ApiError, request, type MediaTokenRequest } from './api.js';
 import { ContentImage } from './content-controls.js';
 import { FilePicker } from './file-picker.js';
 import { t } from './i18n.js';
@@ -8,6 +8,7 @@ import { TavernAssetEditor } from './tavern-editor.js';
 import { useMediaGrant } from './media-grant.js';
 import { TavernChat } from './tavern-chat.js';
 import { WorldbookTermPacks } from './worldbook-controls.js';
+import { useOpenedSubscription } from './subscription-navigation.js';
 
 type Row = Record<string, unknown>;
 const enc = encodeURIComponent;
@@ -560,6 +561,7 @@ export function ChannelPage({
 
 export function PostPage({ source, workId }: { source: string; workId: string }) {
   const value = usePage<Row>('/api/v1/posts/' + [source, workId].map(enc).join('/'));
+  const updateRead = useOpenedSubscription(!value.loading && !value.error && value.data?.source === source && value.data.id === workId);
   return (
     <>
       {value.loading ? (
@@ -577,6 +579,7 @@ export function PostPage({ source, workId }: { source: string; workId: string })
       ) : value.data ? (
         <PostCard post={value.data} standalone />
       ) : null}
+      {updateRead.error ? <button className="chip" onClick={updateRead.retry}>{t('标为已读')}</button> : null}
     </>
   );
 }
@@ -591,14 +594,70 @@ interface GameView {
   height: number;
 }
 
-export function GameResources({ source, workId, online = false }: { source: string; workId: string; online?: boolean }) {
+export function GameDownloadRecovery() {
+  const params = new URLSearchParams(window.location.hash.slice(1));
+  const ticket = params.get('ticket');
+  const source = params.get('source');
+  const work = params.get('work');
+  return (
+    <section className="section-block">
+      <h1>{t('下载失败')}</h1>
+      <div className="action-row">
+        {ticket && /^[a-zA-Z0-9_-]{43}$/.test(ticket) && (
+          <a className="primary-link" href={'/api/v1/game-files/' + ticket}>{t('重试下载')}</a>
+        )}
+        {source && work ? (
+          <a className="chip" href={'/work/' + enc(source) + '/' + enc(work)}>{t('返回作品详情')}</a>
+        ) : <a className="chip" href="/discover">{t('返回首页')}</a>}
+      </div>
+    </section>
+  );
+}
+
+export function GameResources({ source, workId, title, online = false }: { source: string; workId: string; title: string; online?: boolean }) {
   const [items, setItems] = useState<Row[]>([]);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [resolved, setResolved] = useState<Row>();
+  const [confirmationUrl, setConfirmationUrl] = useState<string>();
   const [game, setGame] = useState<GameView>();
   const [attempt, setAttempt] = useState(0);
   const base = '/api/v1/games/' + [source, workId].map(enc).join('/');
+  const route=new URLSearchParams(location.search);
+  const selectedResource=route.get('gameResource');
+  const selectedChannel=route.get('gameChannel');
+  const retryScope=!!selectedResource && !!selectedChannel;
+  const scopedItems=retryScope ? items.filter(value=>value.id===selectedResource) : items;
+  async function enqueue(url:string) {
+    if (loading) return;
+    setLoading(true);setError('');
+    try {
+      await request(url+'/enqueue',{method:'POST',body:JSON.stringify({title})});
+      setResolved(undefined);showToast(t('已加入下载队列'),'success');
+    } catch(err) {setError(errorText(err));}
+    finally {setLoading(false);}
+  }
+  const currentRequest = useRef<AbortController | undefined>(undefined);
+  useEffect(() => () => currentRequest.current?.abort(), []);
+  const copy = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(t('已复制'), 'success');
+    } catch {
+      showToast(t('复制失败，请重试'), 'danger');
+    }
+  };
+  const copyAll = (value: Row) => {
+    const lines = [title];
+    const codes = value.extractionCodes as string[] | undefined;
+    for (const [index, url] of ((value.urls as string[]) ?? []).entries()) {
+      lines.push('', t('链接 {number}', { number: index + 1 }) + ': ' + url);
+      const code = codes?.[index] || value.extractionCode;
+      if (code) lines.push(t('提取码') + ': ' + code);
+    }
+    if (value.archivePassword) lines.push('', t('解压密码') + ': ' + value.archivePassword);
+    void copy(lines.join('\n'));
+  };
 
   useEffect(() => {
     if (online) return;
@@ -617,27 +676,55 @@ export function GameResources({ source, workId, online = false }: { source: stri
   }, [base, online, attempt]);
 
   const resolve = async (resource: Row, channel: Row) => {
-    const desc = channel.requiresReply
-      ? t('将向原站发送以下回复后获取链接：\n') + String(channel.replyText ?? '')
-      : undefined;
-    const ok = await confirmAction({
-      title: channel.requiresReply ? t('提交回复并获取资源链接？') : t('获取此资源渠道的当次链接？'),
-      description: desc,
+    if (currentRequest.current) return;
+    const requestScope = new AbortController();
+    currentRequest.current = requestScope;
+    const permissionKey = 'hp:game-reply:' + encodeURIComponent(source);
+    const needsReply = channel.requiresReply === true;
+    let alreadyAllowed = false;
+    if (needsReply) {
+      try { alreadyAllowed = localStorage.getItem(permissionKey) === 'allow'; }
+      catch { /* 浏览器禁用存储时保留逐次确认。 */ }
+    }
+    let remember = false;
+    const ok = alreadyAllowed || await confirmAction({
+      title: needsReply ? t('提交回复并获取资源链接？') : t('获取此资源渠道的当次链接？'),
+      description: needsReply ? <>
+        {t('将向原站发送以下回复后获取链接：\n') + String(channel.replyText ?? '')}
+        <br />
+        <label><input type="checkbox" onChange={event => { remember = event.currentTarget.checked; }} /> {t('这个站点不再询问')}</label>
+      </> : undefined,
     });
-    if (!ok) return;
+    if (!ok || requestScope.signal.aborted) {
+      currentRequest.current = undefined;
+      return;
+    }
+    if (needsReply && remember) {
+      try { localStorage.setItem(permissionKey, 'allow'); }
+      catch { /* 本次确认仍有效，下次明确选择渠道时重新询问。 */ }
+    }
     setLoading(true);
     setResolved(undefined);
+    setConfirmationUrl(undefined);
     try {
       setResolved(
         await request(base + '/resolve', {
           method: 'POST',
-          body: JSON.stringify({ resourceId: resource.id, channelId: channel.id, confirmed: true }),
+          signal: requestScope.signal,
+          body: JSON.stringify({ resourceId: resource.id, channelId: channel.id, consent: channel.consent, confirmed: true }),
         }),
       );
       setError('');
     } catch (err) {
-      setError(errorText(err));
+      if (!requestScope.signal.aborted) {
+        setError(errorText(err));
+        if (err instanceof ApiError && err.code === 'CONFIRM_REQUIRED') {
+          const address = (err.details as { confirmationUrl?: unknown } | undefined)?.confirmationUrl;
+          if (typeof address === 'string') setConfirmationUrl(address);
+        }
+      }
     } finally {
+      currentRequest.current = undefined;
       setLoading(false);
     }
   };
@@ -658,18 +745,22 @@ export function GameResources({ source, workId, online = false }: { source: stri
             className="primary-link"
             disabled={loading}
             onClick={() => {
+              if (currentRequest.current) return;
+              const scope = new AbortController();
+              currentRequest.current = scope;
               setLoading(true);
-              void request<GameView>(base + '/play', { method: 'POST', body: '{}' })
+              setError('');
+              void request<GameView>(base + '/play', { method: 'POST', body: '{}', signal: scope.signal })
                 .then(setGame)
-                .catch((err) => setError(errorText(err)))
-                .finally(() => setLoading(false));
+                .catch((err) => { if (!scope.signal.aborted) setError(errorText(err)); })
+                .finally(() => { currentRequest.current = undefined; if (!scope.signal.aborted) setLoading(false); });
             }}
           >
             {t('开始游玩')}
           </button>
         )
       ) : (
-        items.map((resource) => (
+        scopedItems.map((resource) => (
           <article key={String(resource.id)} className="feed-item">
             <h3>{String(resource.title || resource.id)}</h3>
             <p>
@@ -694,7 +785,7 @@ export function GameResources({ source, workId, online = false }: { source: stri
               </details>
             ) : null}
             <div className="action-row">
-              {((resource.channels as Row[]) ?? []).map((channel) => (
+              {((resource.channels as Row[]) ?? []).filter(channel=>!retryScope || channel.id===selectedChannel).map((channel) => (
                 <button
                   className="chip"
                   key={String(channel.id)}
@@ -710,30 +801,43 @@ export function GameResources({ source, workId, online = false }: { source: stri
         ))
       )}
 
+      {retryScope && !loading && !scopedItems.some(resource=>((resource.channels as Row[])??[]).some(channel=>channel.id===selectedChannel)) &&
+        <p role="status">{t('暂无游戏资源')}</p>}
       {resolved ? (
         <section className="settings-panel" aria-label={t('当次资源链接')} style={{ marginTop: 16 }}>
           <h3>{t('当次资源链接')}</h3>
           <div className="action-row">
             {resolved.downloadUrl ? (
-              <a className="primary-link" href={String(resolved.downloadUrl)} target="_blank" rel="noreferrer">
-                {t('下载资源文件')}
-              </a>
+              <>
+                <a className="primary-link" href={String(resolved.downloadUrl)} target="_blank" rel="noreferrer">{t('下载资源文件')}</a>
+                <button className="chip" disabled={loading} onClick={()=>void enqueue(String(resolved.downloadUrl))}>{t('加入下载队列')}</button>
+              </>
             ) : (
-              ((resolved.urls as string[]) ?? []).map((url, index) => (
-                <a key={url} className="primary-link" href={url} target="_blank" rel="noreferrer">
-                  {t('打开渠道 ')}
-                  {index + 1}
-                </a>
-              ))
+              ((resolved.urls as string[]) ?? []).map((url, index) => {
+                const code = (resolved.extractionCodes as string[] | undefined)?.[index];
+                return (
+                  <span key={index} className="action-row">
+                    <a className="primary-link" href={url} target="_blank" rel="noreferrer">
+                      {t('打开渠道 ')}{index + 1}
+                    </a>
+                    <button type="button" className="chip" onClick={() => void copy(url)}>{t('复制链接')}</button>
+                    {code && (
+                      <button type="button" className="chip" onClick={() =>
+                        void copy(code)
+                      }>
+                        {t('提取码：')}{code} ({t('复制')})
+                      </button>
+                    )}
+                  </span>
+                );
+              })
             )}
             {resolved.extractionCode ? (
               <button
                 type="button"
                 className="chip"
                 onClick={() =>
-                  void navigator.clipboard
-                    .writeText(String(resolved.extractionCode))
-                    .then(() => showToast(t('已复制提取码'), 'success'))
+                  void copy(String(resolved.extractionCode))
                 }
               >
                 {t('提取码：')}
@@ -745,15 +849,17 @@ export function GameResources({ source, workId, online = false }: { source: stri
                 type="button"
                 className="chip"
                 onClick={() =>
-                  void navigator.clipboard
-                    .writeText(String(resolved.archivePassword))
-                    .then(() => showToast(t('已复制解压密码'), 'success'))
+                  void copy(String(resolved.archivePassword))
                 }
               >
                 {t('解压密码：')}
                 {String(resolved.archivePassword)} ({t('复制')})
               </button>
             ) : null}
+            {Array.isArray(resolved.urls) && resolved.urls.length > 0 ? (
+              <button type="button" className="chip" onClick={() => copyAll(resolved)}>{t('复制全部')}</button>
+            ) : null}
+            <button type="button" className="chip" onClick={() => setResolved(undefined)}>{t('完成')}</button>
           </div>
         </section>
       ) : null}
@@ -762,6 +868,7 @@ export function GameResources({ source, workId, online = false }: { source: stri
       {error ? (
         <p role="alert" className="action-row">
           {error}
+          {confirmationUrl ? <a href={confirmationUrl} target="_blank" rel="noreferrer">{t('打开原站')}</a> : null}
           {!online ? (
             <button className="chip" onClick={() => setAttempt((value) => value + 1)}>
               {t('重试内容')}

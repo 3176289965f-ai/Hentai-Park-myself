@@ -1,4 +1,13 @@
 ARG BASE_IMAGE=node:24.22.3-bookworm-slim
+FROM rust:1.97.1-bookworm AS daemon
+WORKDIR /app
+COPY Cargo.toml Cargo.lock ./
+COPY native ./native
+COPY tools/park-bindgen ./tools/park-bindgen
+COPY assets ./assets
+COPY clients/web/packages/domain-model/src/block-vocabulary.json ./clients/web/packages/domain-model/src/block-vocabulary.json
+RUN cargo build --release --locked -p park-daemon
+
 FROM --platform=$BUILDPLATFORM ${BASE_IMAGE} AS build
 WORKDIR /app/clients/web
 RUN npm install -g pnpm@10.33.2
@@ -9,7 +18,7 @@ COPY clients/web/scripts ./scripts
 COPY assets /app/assets
 COPY pubspec.yaml /app/pubspec.yaml
 RUN pnpm install --frozen-lockfile
-RUN pnpm build
+RUN node scripts/build.mjs --external-daemon
 RUN CI=true pnpm install --prod --frozen-lockfile --offline
 
 FROM ${BASE_IMAGE} AS runtime
@@ -26,6 +35,7 @@ COPY --from=build /app/clients/web/assets ./assets
 COPY --from=build /app/clients/web/scripts ./scripts
 COPY --from=build /app/clients/web/packages ./packages
 COPY --from=build /app/clients/web/apps ./apps
+COPY --from=daemon /app/target/release/park-daemon ./apps/api/dist/park-daemon
 RUN --mount=type=cache,id=hpweb-apt-${TARGETARCH},target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=hpweb-playwright-${TARGETARCH},target=/browser-cache \
     if [ -n "$APT_MIRROR" ] && [ -f /etc/apt/sources.list.d/debian.sources ]; then sed -i "s|deb.debian.org|$APT_MIRROR|g" /etc/apt/sources.list.d/debian.sources; fi && \

@@ -271,7 +271,7 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
         format: 'json',
         data: draft,
         version: asset.version,
-        portrait,
+        portrait: portrait ?? (copy ? asset.originalPng : undefined),
       };
       const value = asset.assetId
         ? await api.tavernUpdateAsset(String(asset.assetId), { ...payload, copy })

@@ -1,10 +1,12 @@
+import {buildPolyfills} from './build-polyfills.mjs';
 import { spawnSync } from 'node:child_process';
 import { assertSupportedNode } from './node-version.mjs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { mkdir, rm } from 'node:fs/promises';
-import { prepareSharedAssets } from './shared-assets.mjs';
+import { copyFile, rm, writeFile } from 'node:fs/promises';
+import { prepareSharedAssets, repositoryRoot } from './shared-assets.mjs';
+import { buildInputFingerprint, buildStamp } from './build-inputs.mjs';
 
 assertSupportedNode();
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -21,6 +23,10 @@ function run(binPath, args) {
 }
 
 const typesOnly = process.argv.includes('--types-only');
+const externalDaemon = process.argv.includes('--external-daemon');
+const inputFingerprint = !typesOnly && !externalDaemon && process.platform === 'win32'
+  ? await buildInputFingerprint(repositoryRoot)
+  : undefined;
 const projects = [
   'packages/source-contract',
   'packages/domain-model',
@@ -38,24 +44,7 @@ if (!typesOnly) {
   for (const project of projects) {
     await rm(join(root, project, 'dist'), { recursive: true, force: true });
   }
-  const sourceRequire = createRequire(new URL('../apps/source-runner/package.json', import.meta.url));
-  const { build } = sourceRequire('esbuild');
-  await mkdir(join(root, 'assets/runtime'), { recursive: true });
-  // URL, URLSearchParams, and DOMParser come from polyfills; TextDecoder/TextEncoder/atob/btoa/crypto
-  // are backed by host ICU & Buffer bridges inside source-runner for full multi-charset support (GBK, Shift-JIS, EUC-JP, Big5, UTF-8).
-  await build({
-    stdin: {
-      contents:
-        "import URL from 'core-js-pure/actual/url/index.js'; import URLSearchParams from 'core-js-pure/actual/url-search-params/index.js'; import {DOMParser} from 'linkedom/worker'; Object.assign(globalThis,{URL,URLSearchParams,DOMParser});",
-      resolveDir: join(root, 'apps/source-runner'),
-      sourcefile: 'runtime-polyfills.js',
-    },
-    bundle: true,
-    platform: 'browser',
-    format: 'iife',
-    outfile: join(root, 'assets/runtime/polyfills.js'),
-    logLevel: 'warning',
-  });
+  await buildPolyfills(join(root, 'assets/runtime/polyfills.js'));
 }
 
 for (const project of projects) {
@@ -76,6 +65,20 @@ if (typesOnly) {
   process.exit(0);
 }
 
+if (!externalDaemon) {
+  const compiled = spawnSync('cargo', ['build','--locked','--release','-p','park-daemon','--message-format=json-render-diagnostics'], {
+    cwd: root, encoding: 'utf8', windowsHide: true, stdio: ['ignore','pipe','inherit'], maxBuffer: 16 * 1024 * 1024,
+  });
+  if (compiled.error) throw compiled.error;
+  if (compiled.status !== 0) process.exit(compiled.status ?? 1);
+  const artifact = compiled.stdout.trim().split('\n').map(line => JSON.parse(line))
+    .find(item => item.target?.name === 'park-daemon' && item.executable);
+  if (!artifact) throw Error('Missing park-daemon executable');
+  await copyFile(artifact.executable, join(root, 'apps/api/dist', process.platform === 'win32' ? 'park-daemon.exe' : 'park-daemon'));
+}
 run(join(root, 'scripts/source-index.mjs'), []);
 const webRequire = createRequire(new URL('../apps/web/package.json', import.meta.url));
 run(join(dirname(webRequire.resolve('vite/package.json')), 'bin/vite.js'), ['build', 'apps/web']);
+if (inputFingerprint && inputFingerprint === await buildInputFingerprint(repositoryRoot)) {
+  await writeFile(join(root, buildStamp), inputFingerprint + '\n');
+}

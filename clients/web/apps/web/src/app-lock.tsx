@@ -9,7 +9,7 @@ import { errorMessage } from './page-ui.js';
  * Non-destructive App Lock overlay: keeps <App /> mounted underneath so reading position,
  * video playback state, form drafts, and cached shelves are never destroyed when locked.
  */
-export function AppLockGate({ initialLocked = false, children }: { initialLocked?: boolean; children: ReactNode }) {
+export function AppLockGate({ initialLocked = false, onUnlock, children }: { initialLocked?: boolean; onUnlock?: () => void; children: ReactNode }) {
   const [locked, setLocked] = useState(initialLocked);
   const [pin, setPin] = useState('');
   const [busy, setBusy] = useState(false);
@@ -62,6 +62,7 @@ export function AppLockGate({ initialLocked = false, children }: { initialLocked
       const next = await api.session.unlock(pin.trim());
       setPin('');
       setLocked(next.locked === true);
+      if (!next.locked) onUnlock?.();
       window.dispatchEvent(new Event('hp:resume-read'));
     } catch (reason) {
       setError(errorMessage(reason));

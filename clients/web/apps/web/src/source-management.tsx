@@ -22,6 +22,7 @@ export function SourceManagement({ source, manifest, enabled }: { source: string
     (item) => !((manifest.account as Row | undefined)?.managedAccount === true && item.key === 'managedAccount'),
   );
   const [settings, setSettings] = useState<Row>({});
+  const [hasRequestHeaders, setHasRequestHeaders] = useState(false);
   const [version, setVersion] = useState(0);
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -30,8 +31,9 @@ export function SourceManagement({ source, manifest, enabled }: { source: string
 
   const reload = async (signal?: AbortSignal) => {
     if (declarations.length || (manifest.account as Row | undefined)?.managedAccount === true) {
-      const result = await request<{ settings: Row; version: number }>(path + '/settings', { signal });
+      const result = await request<{ settings: Row; version: number; hasRequestHeaders: boolean }>(path + '/settings', { signal });
       if (!signal?.aborted) {
+        setHasRequestHeaders(result.hasRequestHeaders);
         setSettings(result.settings);
         setVersion(result.version);
         setDirty(false);
@@ -58,11 +60,12 @@ export function SourceManagement({ source, manifest, enabled }: { source: string
     setBusy(true);
     setNotice('');
     try {
-      const result = await request<{ settings: Row; version: number }>(path + '/settings', {
+      const result = await request<{ settings: Row; version: number; hasRequestHeaders: boolean }>(path + '/settings', {
         method: 'PATCH',
         body: JSON.stringify({ settings, version, requestKey: crypto.randomUUID() }),
       });
       setSettings(result.settings);
+      setHasRequestHeaders(result.hasRequestHeaders);
       setVersion(result.version);
       setDirty(false);
       setNotice(t('站点设置已保存。'));
@@ -253,12 +256,16 @@ export function SourceManagement({ source, manifest, enabled }: { source: string
                     <input
                       type={item.type === 'number' ? 'number' : item.type === 'password' ? 'password' : 'text'}
                       value={typeof value === 'string' || typeof value === 'number' ? value : ''}
+                      placeholder={item.key === 'siteRequestHeaders' && hasRequestHeaders && value === undefined ? '••••••••' : undefined}
                       autoComplete="off"
                       onChange={(event) =>
                         change(item.type === 'number' ? Number(event.target.value) : event.target.value)
                       }
                     />
                   )}
+                  {item.key === 'siteRequestHeaders' && hasRequestHeaders && value === undefined ? (
+                    <button type="button" className="chip" onClick={() => change('')}>{t('清除')}</button>
+                  ) : null}
                   <small>{item.description ? pluginText(manifest, item.description) : null}</small>
                 </label>
               );

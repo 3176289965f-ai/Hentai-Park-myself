@@ -1,12 +1,14 @@
-name: iOS build
+name: Apple builds
 on:
   pull_request:
     paths:
-      - 'ios/**'
-      - 'lib/**'
+      - 'clients/apple/**'
+      - 'native/**'
+      - 'Cargo.*'
       - 'assets/**'
       - 'pubspec.*'
-      - 'tools/ios_*'
+      - 'tools/build_apple_core.py'
+      - 'tools/package_apple.sh'
       - 'tools/platform_build.mjs'
       - '.github/workflows/build.yml'
       - '.github/workflows/ios.yml'
@@ -19,4 +21,4 @@ jobs:
   build:
     uses: ./.github/workflows/build.yml
     with:
-      matrix: '{"include":[{"platform":"ios","os":"xcode-27","arch":"arm64"}]}'
+      matrix: '{"include":[{"platform":"apple","os":"macos-15","arch":"universal"}]}'

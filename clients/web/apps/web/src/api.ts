@@ -1,5 +1,6 @@
 import { t } from './i18n.js';
-import type { DownloadIdentity } from './native.js';
+import { sharedStateStore, type DownloadIdentity } from './native.js';
+import { workIdentityKey } from '@hentai-park/domain-model';
 import type {
   CapabilitySnapshot,
   DownloadTaskStatus,
@@ -65,6 +66,7 @@ export type Session = {
   authenticated: boolean;
   locked?: boolean;
   hasPin?: boolean;
+  hasInstanceCredential?: boolean;
   csrfToken?: string;
   requestId?: string;
 };
@@ -86,6 +88,8 @@ export type Source = {
 export type VoiceNodeType = 'directory' | 'audio' | 'video' | 'subtitle' | 'image' | 'script' | 'other';
 export type MediaTokenRequest = { source: string; resourceKey: string; authorizationId: string; directUrl?: string };
 
+export type ComicReaderMode = 'vertical' | 'leftToRight' | 'rightToLeft';
+export type WorkReaderMode = { mode: ComicReaderMode | null; version: number };
 export type ApiWork = {
   source: string;
   workId: string;
@@ -100,8 +104,6 @@ export type ApiWork = {
   contentUpdatedAt?: string | null;
   category: string;
   tags?: WorkTag[];
-  tagSearchMaxTerms?: number;
-  tagSearchMaxLength?: number;
   cover?: string | null;
   coverAuthorization?: MediaTokenRequest;
   summary?: string | null;
@@ -235,6 +237,10 @@ export type ReaderPayload = ApiChapter & {
   subtitles?: Array<{ mediaAuthorization: MediaTokenRequest; label: string; language?: string }>;
 };
 export type DownloadTask = {
+  damaged?: boolean;
+  coverAuthorization?: MediaTokenRequest;
+  lastReadAt?: string | null;
+  chapterSort?: number | null;
   recording?: { durationSeconds: number; stopRequested: boolean };
   mediaKind?: string;
   taskId: string;
@@ -317,6 +323,10 @@ export type HistoryEntry = {
   readState?: ReadState | null;
   updatedAt?: string;
 };
+export function historyScopeKey(entry: Pick<HistoryEntry, 'source' | 'workId' | 'chapterId'>): string {
+  return JSON.stringify([entry.source, entry.workId, entry.chapterId ?? null]);
+}
+
 export type RankingItem = {
   source: string;
   rank: number;
@@ -364,6 +374,17 @@ function requestKey() {
 }
 let csrfToken = '';
 let currentSessionId = '';
+const logoutKey = 'hp:session-logout';
+const sessionChannel = typeof window !== 'undefined' && 'BroadcastChannel' in window ? new BroadcastChannel(logoutKey) : undefined;
+function clearSession() {
+  csrfToken = '';
+  currentSessionId = '';
+  window.dispatchEvent(new Event('hp:unauthorized'));
+}
+if (sessionChannel) sessionChannel.onmessage = event => {if (event.data === 'logout') clearSession();};
+else if (typeof window !== 'undefined') window.addEventListener('storage',event => {
+  if (event.key === logoutKey) clearSession();
+});
 let documentActive = true;
 if (typeof window !== 'undefined') {
   window.addEventListener('pagehide', () => {
@@ -457,7 +478,9 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
     if (response.status === 423 || shape?.code === 'APP_LOCKED') {
       if (typeof window !== 'undefined') window.dispatchEvent(new Event('hp:app-locked'));
     } else if (response.status === 401 && shape?.causeCategory !== 'source' && typeof window !== 'undefined') {
-      if (!path.endsWith('/session/login') && !path.endsWith('/session/unlock')) {
+      if (path.endsWith('/session/app-lock-pin')) {
+        window.dispatchEvent(new Event('hp:retry-read'));
+      } else if (!path.endsWith('/session/login') && !path.endsWith('/session/unlock')) {
         window.dispatchEvent(new Event('hp:unauthorized'));
       }
     }
@@ -473,9 +496,11 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
     currentSessionId = next;
   }
   if (path.endsWith('/session/logout')) {
-    csrfToken = '';
-    currentSessionId = '';
-    window.dispatchEvent(new Event('hp:unauthorized'));
+    if (sessionChannel) sessionChannel.postMessage('logout');
+    else {
+      try {localStorage.setItem(logoutKey,crypto.randomUUID());} catch { /* 已禁用跨标签存储。 */ }
+    }
+    clearSession();
   }
   if (
     response.ok &&
@@ -577,17 +602,17 @@ export const api = {
         method: 'POST',
         body: JSON.stringify({ requestKey: requestKey() }),
       }),
-    setAppLockPin: (pin: string, clear = false) =>
-      request<{ configured: boolean; hasPin: boolean }>('/api/v1/session/app-lock-pin', {
+    setAppLockPin: (pin: string | null, currentPin?: string) =>
+      request<{ configured: boolean }>('/api/v1/session/app-lock-pin', {
         method: 'POST',
-        body: JSON.stringify(clear ? { clear: true, requestKey: requestKey() } : { pin, requestKey: requestKey() }),
+        body: JSON.stringify({ pin, currentPin, requestKey: requestKey() }),
       }),
   },
   discovery: (
     params: { limit?: number; cursor?: string; source?: string; category?: string; categories?: string; refresh?: boolean } = {},
     signal?: AbortSignal,
   ) =>
-    request<ApiEnvelope<ApiWork> & { shelves: DiscoveryShelf[] }>(
+    request<ApiEnvelope<ApiWork> & { shelves: DiscoveryShelf[]; sources: Array<{source: string; status: string}> }>(
       '/api/v1/discovery' + query({ ...params, refresh: params.refresh ? 'true' : undefined }),
       { signal },
     ),
@@ -614,7 +639,7 @@ export const api = {
       body: JSON.stringify({ ...body, requestKey: requestKey() }),
     }),
   suggestions: (keyword: string, source?: string, signal?: AbortSignal) =>
-    request<{ items: Array<{ keyword: string; label: string; subtitle?: string; appendable?: boolean }> }>(
+    request<{ items: Array<{ keyword: string; label: string; subtitle?: string }> }>(
       source
         ? '/api/v1/sources/' + enc(source) + '/suggestions' + query({ keyword })
         : '/api/v1/suggestions' + query({ keyword }),
@@ -682,6 +707,12 @@ export const api = {
     }>('/api/v1/sources/' + enc(source) + '/rankings/' + enc(board) + '/options', { signal }),
   work: (source: string, workId: string, signal?: AbortSignal) =>
     request<ApiWork>('/api/v1/works/' + enc(source) + '/' + enc(workId), { signal }),
+  readerMode: (source: string, workId: string, signal?: AbortSignal) =>
+    request<WorkReaderMode>('/api/v1/works/' + enc(source) + '/' + enc(workId) + '/reader-mode', { signal }),
+  setReaderMode: (source: string, workId: string, mode: ComicReaderMode | null, version: number) =>
+    request<WorkReaderMode>('/api/v1/works/' + enc(source) + '/' + enc(workId) + '/reader-mode', {
+      method: 'PUT', body: JSON.stringify({ mode, version, requestKey: requestKey() }),
+    }),
   chapters: (
     source: string,
     workId: string,
@@ -712,13 +743,24 @@ export const api = {
     ),
   library: (params: { cursor?: string; limit?: number } = {}) =>
     request<ApiEnvelope<LibraryEntry>>('/api/v1/library' + query(params)),
+  similarFavorite: (source: string, workId: string, signal?: AbortSignal) =>
+    request<{ match: Pick<ApiWork, 'source' | 'workId' | 'title' | 'category' | 'presentation'> | null }>(
+      '/api/v1/library/similar-favorite' + query({ source, workId }), { signal },
+    ),
   libraryUpdates: (params: { cursor?: string; limit?: number } = {}, signal?: AbortSignal) =>
     request<ApiEnvelope<LibraryUpdateItem>>('/api/v1/library/updates' + query(params), { signal }),
-  setLibrary: (body: { source: string; workId: string; favorite?: boolean; categoryIds?: string[]; version?: number }) =>
-    request<LibraryEntry>('/api/v1/library', {
+  setLibrary: async (body: { source: string; workId: string; favorite?: boolean; categoryIds?: string[]; version?: number }) => {
+    const saved = await request<LibraryEntry>('/api/v1/library', {
       method: 'POST',
       body: JSON.stringify({ ...body, requestKey: requestKey() }),
-    }),
+    });
+    const key = workIdentityKey({ source: saved.source, id: saved.workId });
+    const current = sharedStateStore.getSnapshot().collections[key];
+    if (!current || current.version <= saved.version) {
+      sharedStateStore.setState(state => ({ ...state, collections: { ...state.collections, [key]: saved } }), false);
+    }
+    return saved;
+  },
   migrateLibrary: (body: {
     fromSource: string;
     fromWorkId: string;
@@ -741,6 +783,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ requestKey: requestKey() }),
     }),
+  clearSiteCookies: (source: string) =>
+    request<{ source: string; status: string }>('/api/v1/sources/' + enc(source) + '/cookies', {
+      method: 'DELETE',
+      body: JSON.stringify({ requestKey: requestKey() }),
+    }),
   history: (
     params: {
       cursor?: string;
@@ -761,6 +808,20 @@ export const api = {
           uniqueWorks: params.uniqueWorks ? 'true' : undefined,
         }),
     ),
+  deleteHistoryEntries: (scopeKeys: string[]) =>
+    request<{ deleted: boolean }>('/api/v1/history', {
+      method: 'DELETE',
+      body: JSON.stringify({ scopeKeys, requestKey: requestKey() }),
+    }),
+  clearHistoryScope: (source?: string, categories?: string) =>
+    request<{ deleted: boolean }>('/api/v1/history', {
+      method: 'DELETE',
+      body: JSON.stringify({
+        ...(source === undefined && categories === undefined ? { all: true } :
+          { scope: { source, categories: categories === undefined ? undefined : categories.split(',').filter(Boolean) } }),
+        requestKey: requestKey(),
+      }),
+    }),
   saveHistory: (
     source: string,
     workId: string,
@@ -791,6 +852,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ requestKey: requestKey() }),
     }),
+  removeDamagedDownload: (id: string, version: number) =>
+    request<{taskId: string}>('/api/v1/downloads/' + enc(id) + '/damaged-record', {
+      method: 'DELETE',
+      body: JSON.stringify({version, requestKey: requestKey()}),
+    }),
   deleteDownload: (id: string) =>
     request<Record<string, unknown>>('/api/v1/downloads/' + enc(id), {
       method: 'DELETE',
@@ -806,7 +872,8 @@ export const api = {
       method: 'POST',
       headers: {
         'Content-Type': 'application/zip',
-        'x-comic-title': encodeURIComponent(file.name.replace(/\.cbz$/i, '')),
+        'idempotency-key': requestKey(),
+        'x-comic-filename': encodeURIComponent(file.name.replace(/\.cbz$/i, '')),
       },
       body: buffer,
     });
@@ -860,7 +927,6 @@ export const api = {
       partitions: Record<string, { incoming: number; added: number; replaced: number; retained: number; conflicts: number }>;
       totals: { incoming: number; added: number; replaced: number; retained: number; conflicts: number };
       restoredSourcesDisabled: boolean;
-      skipped?: string[];
       preview: true;
       canImport: true;
     }>('/api/v1/backup/import/preview', { method: 'POST', body: JSON.stringify({ backup }) }),
@@ -870,7 +936,6 @@ export const api = {
       partitions: Record<string, { incoming: number; added: number; replaced: number; retained: number; conflicts: number }>;
       totals: { incoming: number; added: number; replaced: number; retained: number; conflicts: number };
       restoredSourcesDisabled: boolean;
-      skipped?: string[];
       preview: true;
       canImport: true;
     }>('/api/v1/backup/import/preview', { method: 'POST', body: JSON.stringify({ parkbakBase64 }) });

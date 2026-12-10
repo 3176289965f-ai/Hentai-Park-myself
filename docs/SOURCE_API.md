@@ -195,6 +195,8 @@ return { browser: {
 
 ### 选项定义
 
+站点设置中的 `siteUserAgent`、`siteRequestHeaders` 和 `siteCookieImport` 由客户端保留。插件无需声明这些字段，也不能通过 `this.config` 读取它们。
+
 `feeds[].options`、`searchFilters`、`settings` 使用同一种格式：
 
 ```js
@@ -415,6 +417,7 @@ async resolveGameResource(workId, resourceId, channelId) {}
 
 - `authors` 为原站提供的作者名称数组，`uploader` 为上传者标识，用于源内作者屏蔽。列表应尽量提供这些字段；不得从标题或含义不明的副标题猜测作者。列表缺失时，长按屏蔽作者会尝试从详情补充。
 - 详情的 `authorSearch` 可提供 `{keyword, filters?}` 或 `{url}`：后者必须为原站明确的作者主页，经过 `resolveContentLink` 识别；支持作品列表时由 `searchLink` 分页浏览，否则保留原网页入口。多个作者不得共用一个无关作者的主页地址。
+- 对于完整、可分页的作者视频列表，`resolveContentLink` 可在 `type: "search"` 结果中附加 `authorPlaylist: true`。插件须支持 `videos`，并让 `searchLink` 按原站顺序返回同一作者的全部分页。Android 可将结果保存为本地播放列表。
 
 - 小说列表统一提供 `id`、`title`、`cover: ''`、`mediaKind: 'novel'`、`language`、`authors: []`、`subtitle`（简介或摘要）、`category`、`tags: []`、`uploaded`（原站日期）。缺失文本用空字符串，缺失集合用空数组；不补造作者、日期、分类或简介，不为列表逐项请求详情。插件负责把原站明确标注的作者、分类从标题中分离，保留作品名和原始 ID；论坛回帖标记、字节数、导航链接与占位简介不作为作品内容。共用小说行按标题、作者、简介、日期及分类标签展示真实信息。
 

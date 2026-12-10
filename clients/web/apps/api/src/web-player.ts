@@ -1,5 +1,6 @@
 import {randomBytes} from 'node:crypto';
 import {once} from 'node:events';
+import {diagnosticCode} from '@hentai-park/source-contract';
 import type {FastifyInstance,FastifyRequest,FastifyReply} from 'fastify';
 import type {PluginManifest} from '@hentai-park/source-contract';
 import type {BrowserWorker,WebVideoCommand,WebVideoState} from '@hentai-park/browser-worker';
@@ -12,8 +13,8 @@ export class ControlledWebPlayers {
   private players=new Map<string,Player>();
   private timer:ReturnType<typeof setInterval>;
   constructor(private readonly browser:BrowserWorker,private readonly host:CatalogHost){this.timer=setInterval(()=>{for(const player of this.players.values())if(player.expiresAt<=Date.now())this.background(this.close(player.id));},15000);this.timer.unref();}
-  private background(result:Promise<unknown>){void result.catch(error=>console.error('web-player cleanup failed',{code:(error as {code?:string}).code??'BROWSER_ERROR'}));}
-  private async failed(player:Player,error:unknown){player.error=(error as {code?:string}).code??'BROWSER_ERROR';player.controller.abort();await this.browser.cancel(player.browserId);}
+  private background(result:Promise<unknown>){void result.catch(error=>console.error('web-player cleanup failed',{code:diagnosticCode((error as {code?:string})?.code,'BROWSER_ERROR')}));}
+  private async failed(player:Player,error:unknown){player.error=diagnosticCode((error as {code?:string})?.code,'BROWSER_ERROR');player.controller.abort();await this.browser.cancel(player.browserId);}
   async open(identity:Identity,owner:string,manifest:PluginManifest,value:unknown,signal?:AbortSignal){
     if(!manifest.capabilities?.webVideo)throw failure('UNSUPPORTED',422);
     if(!value||typeof value!=='object'||Array.isArray(value))throw failure('PARSE');const descriptor=value as Record<string,unknown>;if(typeof descriptor.url!=='string'||descriptor.url.length>8192)throw failure('PARSE');
@@ -66,5 +67,5 @@ export function registerWebPlayerRoutes(app:FastifyInstance,pool:ControlledWebPl
   app.get('/api/v1/web-player/:id/frames',async(request,reply)=>{const {id,owner}=identity(request);await pool.frames(id,owner,reply,()=>session.valid(request));});
   app.get('/api/v1/web-player/:id/audio',async(request,reply)=>{const {id,owner}=identity(request);await pool.audio(id,owner,reply,()=>session.valid(request));});
   app.addHook('preClose',()=>pool.closeAll());
-  app.addHook('onSend',async(request,reply,payload)=>{if(request.url.startsWith('/api/v1/reader/')&&typeof payload==='string'){let id:string|undefined;try{id=JSON.parse(payload).webPlayer?.playerId;}catch{}if(id){const playerId=id;reply.raw.once('close',()=>{if(!reply.raw.writableFinished)void pool.close(playerId).catch(error=>request.log.error({code:(error as {code?:string}).code??'BROWSER_ERROR'},'web-player undelivered response cleanup failed'));});}}return payload;});
+  app.addHook('onSend',async(request,reply,payload)=>{if(request.url.startsWith('/api/v1/reader/')&&typeof payload==='string'){let id:string|undefined;try{id=JSON.parse(payload).webPlayer?.playerId;}catch{}if(id){const playerId=id;reply.raw.once('close',()=>{if(!reply.raw.writableFinished)void pool.close(playerId).catch(error=>request.log.error({code:diagnosticCode((error as {code?:string})?.code,'BROWSER_ERROR')},'web-player undelivered response cleanup failed'));});}}return payload;});
 }

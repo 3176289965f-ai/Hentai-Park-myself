@@ -1,6 +1,7 @@
 (function () {
   'use strict';
   const HOME = 'https://www.book18.org';
+  const WORK_ID = /^(?:[1-9]\d{0,12}|chapters\/[^/?#\r\n]{1,250})$/;
   function idValue(id) {
     let s;
     try {
@@ -9,7 +10,7 @@
       throw Park.error('NOT_FOUND', '作品编号无效');
     }
     if (
-      !/^(?:[1-9]\d{0,12}|chapters\/[^/?#\r\n]{1,250})$/.test(s) ||
+      !WORK_ID.test(s) ||
       s.includes('://')
     )
       throw Park.error('NOT_FOUND', '作品编号无效');
@@ -74,7 +75,12 @@
     for (const a of d.querySelectorAll('.list-group-item a[href]')) {
       const u = href(a, base);
       if (!u || !/^\/(?:chapters\/[^?#]+|\d+|article\/\d+)$/.test(u.pathname)) continue;
-      const id = decodeURIComponent(u.pathname.replace(/^\/article\//, '/').slice(1));
+      let id;
+      try {
+        id = idValue(u.pathname.replace(/^\/article\//, '/').slice(1));
+      } catch (_) {
+        continue;
+      }
       if (seen.has(id)) continue;
       seen.add(id);
       out.push({
@@ -112,7 +118,7 @@
     },
     key: 'book18',
     name: '色文网',
-    version: '0.0.11', minAppVersion: '0.9.2',
+    version: '0.0.12', minAppVersion: '0.9.2',
     type: 'novel',
     category: 'novel',
     language: 'zh',

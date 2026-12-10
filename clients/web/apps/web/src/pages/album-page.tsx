@@ -9,7 +9,7 @@ import { PageHeader, StateView, errorMessage, useAsync, useServerVersion } from 
 import { usePreferences } from '../preferences.js';
 import { MediaLightboxModal, type LightboxMediaItem } from '../shared/media-lightbox.js';
 
-const albumCache = new Map<string, { items: AlbumItem[]; cursor: string | null | undefined }>();
+const albumCache = new Map<string, { items: AlbumItem[]; cursor: string | null | undefined; expires: number }>();
 
 export function AlbumPage({
   source,
@@ -25,7 +25,10 @@ export function AlbumPage({
   const params = new URLSearchParams(search);
   const scope = params.get('scope') ?? '';
   const cacheKey = JSON.stringify([source, scope]);
-  const cachedAlbum = albumCache.get(cacheKey);
+  const previous = window.history.state?.album?.key === cacheKey ? window.history.state.album : undefined;
+  const [entryId] = useState<string>(() => previous?.entryId ?? crypto.getRandomValues(new Uint32Array(4)).join('-'));
+  const cached = albumCache.get(entryId);
+  const cachedAlbum = cached && cached.expires > Date.now() ? cached : undefined;
   const version = useServerVersion();
   const sourceState = useAsync(() => api.source(source), [source, version], undefined, { cacheKey: 'source:' + source });
   const [items, setItems] = useState<AlbumItem[]>(cachedAlbum?.items ?? []);
@@ -34,22 +37,14 @@ export function AlbumPage({
   const cancelled = useRef(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [attempt, setAttempt] = useState(0);
+  const failedCursor = useRef<string | undefined>(undefined);
   const controller = useRef<AbortController | undefined>(undefined);
   const [expanded, setExpanded] = useState<string[]>([]);
   const [target, setTarget] = useState('');
-  const [kind, setKind] = useState('all');
-  const [from, setFrom] = useState('');
-  const [to, setTo] = useState('');
-
-  const merge = (next: AlbumItem[]) =>
-    setItems((old) => {
-      const map = new Map(old.map((row) => [row.id, row]));
-      for (const row of next) map.set(row.id, row);
-      const value = [...map.values()];
-      albumCache.set(cacheKey, { items: value, cursor });
-      return value;
-    });
+  const [kind, setKind] = useState<string>(previous?.kind ?? 'all');
+  const [from, setFrom] = useState<string>(previous?.from ?? '');
+  const [to, setTo] = useState<string>(previous?.to ?? '');
+  const [dateDraft, setDateDraft] = useState<{ from: string; to: string }>();
 
   const load = async (next?: string) => {
     cancelled.current = false;
@@ -61,28 +56,29 @@ export function AlbumPage({
     try {
       const result = await api.album(source, scope, next, c.signal);
       if (!c.signal.aborted) {
-        merge(result.items);
+        const merged = new Map((next ? items : []).map((row) => [row.id, row]));
+        for (const row of result.items) merged.set(row.id, row);
+        const rows = [...merged.values()];
+        const now = Date.now();
+        for (const [id, entry] of albumCache) if (entry.expires <= now) albumCache.delete(id);
+        albumCache.set(entryId, { items: rows, cursor: result.page.nextCursor, expires: now + 300_000 });
+        setItems(rows);
         setCursor(result.page.nextCursor);
-        const current = albumCache.get(cacheKey);
-        if (current) albumCache.set(cacheKey, { ...current, cursor: result.page.nextCursor });
       }
     } catch (err) {
-      if (!c.signal.aborted) setError(errorMessage(err));
+      if (!c.signal.aborted) {
+        failedCursor.current = next;
+        setError(errorMessage(err));
+      }
     } finally {
       if (!c.signal.aborted) setLoading(false);
     }
   };
 
   useEffect(() => {
-    if (!cachedAlbum) {
-      setItems([]);
-      setCursor(undefined);
-    }
-    autoPages.current = 0;
-    cancelled.current = false;
-    if (scope) void load(cachedAlbum?.cursor ?? undefined);
+    if (scope && !cachedAlbum) void load();
     return () => controller.current?.abort();
-  }, [source, scope, attempt]);
+  }, [source, scope]);
 
   useEffect(() => {
     const stop = () => {
@@ -99,14 +95,20 @@ export function AlbumPage({
 
   useEffect(() => {
     autoPages.current = 0;
-  }, [kind, from, to]);
+    window.history.replaceState({ ...window.history.state, album: { key: cacheKey, entryId, kind, from, to } }, '');
+  }, [cacheKey, entryId, kind, from, to]);
 
   const [showBlocked, setShowBlocked] = useState(false);
   const filtered = items
     .filter((row) => showBlocked || !row.blocked)
     .filter((row) => {
-      const date = row.date ? Date.parse(row.date) : NaN;
-      return (!from || (Number.isFinite(date) && date >= Date.parse(from))) && (!to || (Number.isFinite(date) && date < Date.parse(to) + 86400000));
+      if (!row.media.some((m) => (showBlocked || !m.hiddenByPreferences) && (kind === 'all' || m.type === kind))) return false;
+      if (!from && !to) return true;
+      if (!row.date) return false;
+      const date = new Date(row.date);
+      const day = row.date.length === 10 ? row.date :
+        [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join('-');
+      return (!from || day >= from) && (!to || day <= to);
     });
 
   useEffect(() => {
@@ -117,12 +119,12 @@ export function AlbumPage({
       !error &&
       !cancelled.current &&
       autoPages.current < 3 &&
-      !filtered.some((row) => row.media.some((m) => kind === 'all' || m.type === kind))
+      !filtered.length
     ) {
       autoPages.current++;
       void load(cursor);
     }
-  }, [scope, cursor, loading, error, items, kind, from, to]);
+  }, [scope, cursor, loading, error, items, kind, from, to, showBlocked]);
 
   return (
     <>
@@ -211,24 +213,36 @@ export function AlbumPage({
                     <option value="video">{t('视频')}</option>
                   </select>
                 </label>
-                <label>
-                  {t('起始日期')}
-                  <input type="date" value={from} onChange={(event) => setFrom(event.target.value)} />
-                </label>
-                <label>
-                  {t('结束日期')}
-                  <input type="date" value={to} onChange={(event) => setTo(event.target.value)} />
-                </label>
+                <button className="chip" aria-expanded={!!dateDraft} onClick={() => setDateDraft(dateDraft ? undefined : { from, to })}>
+                  {t('日期范围')}{(from || to) && ' · ' + [from, to].filter(Boolean).join(' – ')}
+                </button>
+                {(from || to) && <button className="chip" onClick={() => { setFrom(''); setTo(''); setDateDraft(undefined); }}>{t('清除日期')}</button>}
               </div>
+              {dateDraft && (
+                <form className="reader-controls" onSubmit={(event) => {
+                  event.preventDefault();
+                  setFrom(dateDraft.from); setTo(dateDraft.to); setDateDraft(undefined);
+                }} onKeyDown={(event) => { if (event.key === 'Escape') setDateDraft(undefined); }}>
+                  <label>{t('起始日期')}
+                    <input type="date" value={dateDraft.from} max={dateDraft.to || undefined} onChange={(e) => setDateDraft({ ...dateDraft, from: e.target.value })} />
+                  </label>
+                  <label>{t('结束日期')}
+                    <input type="date" value={dateDraft.to} min={dateDraft.from || undefined} onChange={(e) => setDateDraft({ ...dateDraft, to: e.target.value })} />
+                  </label>
+                  <button className="chip" type="button" onClick={() => setDateDraft(undefined)}>{t('取消')}</button>
+                  <button className="chip" type="submit">{t('应用')}</button>
+                </form>
+              )}
+              {scope ? <button className="chip" disabled={loading} onClick={() => void load()}>{t('重新加载相册')}</button> : null}
             </details>
 
             {error ? (
               <StatusMessage tone="danger" title={t('相册加载失败')}>
                 {error}
-                <button className="chip" onClick={() => void load(cursor ?? undefined)}>
+                <button className="chip" onClick={() => void load(failedCursor.current)}>
                   {t('重试相册')}
                 </button>
-                <button className="chip" onClick={() => setAttempt((v) => v + 1)}>
+                <button className="chip" onClick={() => void load()}>
                   {t('重新加载相册')}
                 </button>
               </StatusMessage>
@@ -260,22 +274,14 @@ export function AlbumPage({
                   authorization: m.mediaAuthorization,
                   caption: m.previewOnly ? t('仅原站公开预览') : undefined,
                 }));
+                const href = '/' + row.presentation + '/' + [source, row.id].map(encodeURIComponent).join('/');
                 return (
                   <article className="feed-item" key={row.id} data-album-id={row.id}>
                     <div className="section-header" style={{ marginBottom: 8 }}>
                       <h2 style={{ margin: 0, fontSize: 16 }}>
-                        {row.presentation === 'work' ? (
-                          <a
-                            href={'/work/' + [source, row.id].map(encodeURIComponent).join('/')}
-                            onClick={(event) =>
-                              navigateClick(event, navigate, '/work/' + [source, row.id].map(encodeURIComponent).join('/'))
-                            }
-                          >
+                          <a href={href} onClick={(event) => navigateClick(event, navigate, href)}>
                             {row.title}
                           </a>
-                        ) : (
-                          row.title
-                        )}
                       </h2>
                       <button
                         className="chip"
@@ -305,15 +311,15 @@ export function AlbumPage({
                         >
                           {media.map((m, idx) => (
                             <figure key={m.id} data-media-id={m.id} className={m.blurred ? 'album-blurred' : ''}>
-                              <button
-                                type="button"
-                                className="work-preview-button"
-                                style={{ aspectRatio: '1 / 1', position: 'relative' }}
-                                aria-label={(m.type === 'video' ? t('播放视频') : t('查看大图')) + ' · ' + row.title}
-                                onClick={() => setLightbox({ items: streamItems, index: idx, title: row.title })}
-                              >
+                              <div className="album-thumbnail">
+                                <button
+                                  type="button"
+                                  className="work-preview-button"
+                                  aria-label={(m.type === 'video' ? t('播放视频') : t('查看大图')) + ' · ' + row.title}
+                                  onClick={() => setLightbox({ items: streamItems, index: idx, title: row.title })}
+                                />
                                 {m.type === 'image' ? (
-                                  <CoverImage authorization={m.mediaAuthorization} alt={row.title + ' ' + (idx + 1)} allowUnblur />
+                                  <CoverImage authorization={m.previewAuthorization ?? m.mediaAuthorization} alt={row.title + ' ' + (idx + 1)} allowUnblur />
                                 ) : m.previewAuthorization ? (
                                   <CoverImage authorization={m.previewAuthorization} alt={t('视频预览')} allowUnblur />
                                 ) : (
@@ -327,7 +333,7 @@ export function AlbumPage({
                                     ▶ {m.previewOnly ? t('公开预览') : t('视频')}
                                   </span>
                                 ) : null}
-                              </button>
+                              </div>
                             </figure>
                           ))}
                         </div>
@@ -343,7 +349,7 @@ export function AlbumPage({
             </div>
 
             {loading ? <p role="status">{t('正在加载相册')}</p> : null}
-            {scope && !loading && !items.length && !error ? (
+            {scope && !loading && !filtered.length && !error ? (
               <EmptyState title={t('暂无匹配媒体')} detail={t('可调整筛选，或继续加载更多内容。')} />
             ) : null}
             {cursor ? (

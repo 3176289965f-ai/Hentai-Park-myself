@@ -161,6 +161,8 @@ Sources that allow anonymous access but require login for recommendations declar
 
 ### Options
 
+The client reserves `siteUserAgent`, `siteRequestHeaders`, and `siteCookieImport`. Plugins do not declare these site settings and cannot read them through `this.config`.
+
 `feeds[].options`, `searchFilters` and `settings` share one format:
 
 ```js
@@ -351,6 +353,8 @@ Implement `searchSuggestions(keyword, context = {})` to export `capabilities.sea
 ### Lists: `feed` / `search`
 
 Use the publisher’s `coverImages` when a post has no standard cover. `authorSearch` accepts a search query or a verified author URL.
+
+For a complete creator video list, a `type: "search"` result may set `authorPlaylist: true`. The source must implement `videos` and return all pages for the same creator in site order via `searchLink`. Android can save the results as a local playlist.
 
 ```js
 {

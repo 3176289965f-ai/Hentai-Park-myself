@@ -61,7 +61,7 @@ export function legacyInvocation(manifest: PluginManifest, method: string, param
   if (Array.isArray(value.args)) return { path, args: value.args };
   let args: unknown[];
   switch (method) {
-    case 'random': args=[]; break;
+    case 'random': args=[value]; break;
     case 'resolveContentLink': args=[value.url??params]; break;
     case 'resolveLink': args=[value.id??value.workId??params]; break;
     case 'thumbnails': args=[value.id??value.workId,value.page??1]; break;

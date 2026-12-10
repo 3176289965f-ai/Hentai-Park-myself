@@ -28,6 +28,47 @@ public sealed record ParkColorScheme(
     Color Error,
     Color OnError);
 
+// 同一 UI 线程中的窗口共享语义画刷。更新颜色时保留控件及其阅读、播放与焦点状态。
+public sealed class ParkBrushScheme
+{
+    public bool IsDark { get; private set; }
+    public SolidColorBrush Surface { get; } = new();
+    public SolidColorBrush Workspace { get; } = new();
+    public SolidColorBrush Card { get; } = new();
+    public SolidColorBrush ContainerHigh { get; } = new();
+    public SolidColorBrush ContainerHighest { get; } = new();
+    public SolidColorBrush OnSurface { get; } = new();
+    public SolidColorBrush OnSurfaceVariant { get; } = new();
+    public SolidColorBrush Outline { get; } = new();
+    public SolidColorBrush OutlineVariant { get; } = new();
+    public SolidColorBrush Primary { get; } = new();
+    public SolidColorBrush OnPrimary { get; } = new();
+    public SolidColorBrush SecondaryContainer { get; } = new();
+    public SolidColorBrush OnSecondaryContainer { get; } = new();
+    public SolidColorBrush Error { get; } = new();
+    public SolidColorBrush OnError { get; } = new();
+
+    internal void Apply(ParkColorScheme colors)
+    {
+        IsDark = colors.IsDark;
+        Surface.Color = colors.Surface;
+        Workspace.Color = colors.Workspace;
+        Card.Color = colors.Card;
+        ContainerHigh.Color = colors.ContainerHigh;
+        ContainerHighest.Color = colors.ContainerHighest;
+        OnSurface.Color = colors.OnSurface;
+        OnSurfaceVariant.Color = colors.OnSurfaceVariant;
+        Outline.Color = colors.Outline;
+        OutlineVariant.Color = colors.OutlineVariant;
+        Primary.Color = colors.Primary;
+        OnPrimary.Color = colors.OnPrimary;
+        SecondaryContainer.Color = colors.SecondaryContainer;
+        OnSecondaryContainer.Color = colors.OnSecondaryContainer;
+        Error.Color = colors.Error;
+        OnError.Color = colors.OnError;
+    }
+}
+
 /// <summary>
 /// Park Fluent Editorial token engine aligned with lib/ui/theme.dart &amp; docs/design/WINDOWS.md:
 /// - Warm neutral surfaces so covers carry the color
@@ -36,7 +77,28 @@ public sealed record ParkColorScheme(
 /// </summary>
 public static class ParkTheme
 {
-    public static ParkColorScheme Current => BuildScheme(IsEffectiveDark(), ResolveSeedColor());
+    internal static bool HighContrast { get; set; }
+    private static ParkBrushScheme? _palette;
+
+    public static ParkBrushScheme Current => _palette ?? Refresh();
+
+    internal static ParkBrushScheme Refresh()
+    {
+        var palette = _palette ??= new ParkBrushScheme();
+        if (!HighContrast)
+        {
+            palette.Apply(BuildScheme(IsEffectiveDark(), ResolveSeedColor()));
+            return palette;
+        }
+        var ui = new UISettings();
+        var bg = ui.UIElementColor(UIElementType.Window);
+        var fg = ui.UIElementColor(UIElementType.WindowText);
+        var selected = ui.UIElementColor(UIElementType.Highlight);
+        var onSelected = ui.UIElementColor(UIElementType.HighlightText);
+        palette.Apply(new ParkColorScheme(bg.R + bg.G + bg.B < 382, bg, bg, bg, bg, bg, fg, fg, fg, fg,
+            selected, onSelected, selected, onSelected, fg, bg));
+        return palette;
+    }
 
     public static bool IsEffectiveDark()
     {
@@ -153,13 +215,13 @@ public static class ParkTheme
 
     public static SolidColorBrush Brush(Color c) => new(c);
 
-    public static Color ParseHexColor(string? hex, Color fallback)
+    public static SolidColorBrush SourceBrush(string? hex, SolidColorBrush fallback)
     {
         if (string.IsNullOrWhiteSpace(hex)) return fallback;
         var clean = hex.Trim().TrimStart('#');
         if (clean.Length == 6 && uint.TryParse(clean, System.Globalization.NumberStyles.HexNumber, null, out var rgb))
         {
-            return Hex(rgb);
+            return Brush(Hex(rgb));
         }
         return fallback;
     }
@@ -244,7 +306,7 @@ public static class ParkKit
         FontFamily = ParkTheme.SerifFont,
         FontSize = size,
         FontWeight = FontWeights.SemiBold,
-        Foreground = ParkTheme.Brush(ParkTheme.Current.OnSurface),
+        Foreground = ParkTheme.Current.OnSurface,
         TextWrapping = TextWrapping.Wrap,
     };
 
@@ -253,19 +315,19 @@ public static class ParkKit
         var c = ParkTheme.Current;
         var sp = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         if (!string.IsNullOrEmpty(glyph))
-            sp.Children.Add(new FontIcon { Glyph = glyph, FontSize = 14, Foreground = ParkTheme.Brush(c.OnPrimary) });
+            sp.Children.Add(new FontIcon { Glyph = glyph, FontSize = 14, Foreground = c.OnPrimary });
         sp.Children.Add(new TextBlock
         {
             Text = label,
             FontFamily = ParkTheme.SansFont,
             FontWeight = FontWeights.SemiBold,
-            Foreground = ParkTheme.Brush(c.OnPrimary),
+            Foreground = c.OnPrimary,
         });
 
         var btn = new Button
         {
             Content = sp,
-            Background = ParkTheme.Brush(c.Primary),
+            Background = c.Primary,
             BorderThickness = new Thickness(0),
             CornerRadius = new CornerRadius(6),
             Padding = new Thickness(18, 8, 18, 8),
@@ -283,19 +345,19 @@ public static class ParkKit
 
         var sp = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         if (!string.IsNullOrEmpty(glyph))
-            sp.Children.Add(new FontIcon { Glyph = glyph, FontSize = 14, Foreground = ParkTheme.Brush(fg) });
+            sp.Children.Add(new FontIcon { Glyph = glyph, FontSize = 14, Foreground = fg });
         sp.Children.Add(new TextBlock
         {
             Text = label,
             FontFamily = ParkTheme.SansFont,
             FontWeight = selected ? FontWeights.SemiBold : FontWeights.Medium,
-            Foreground = ParkTheme.Brush(fg),
+            Foreground = fg,
         });
 
         var btn = new Button
         {
             Content = sp,
-            Background = ParkTheme.Brush(bg),
+            Background = bg,
             BorderThickness = new Thickness(0),
             CornerRadius = new CornerRadius(6),
             Padding = new Thickness(14, 7, 14, 7),
@@ -303,6 +365,24 @@ public static class ParkKit
         };
         if (onClick is not null) btn.Click += (_, _) => onClick();
         return btn;
+    }
+
+    public static void SetTonalButtonLabel(Button button, string text)
+    {
+        ((StackPanel)button.Content).Children.OfType<TextBlock>().Single().Text = text;
+    }
+
+    public static void SetTonalButtonSelection(Button button, bool selected, string glyph)
+    {
+        var colors = ParkTheme.Current;
+        var foreground = selected ? colors.OnSecondaryContainer : colors.OnSurface;
+        var content = (StackPanel)button.Content;
+        var icon = content.Children.OfType<FontIcon>().Single();
+        var label = content.Children.OfType<TextBlock>().Single();
+        icon.Glyph = glyph;
+        icon.Foreground = label.Foreground = foreground;
+        label.FontWeight = selected ? FontWeights.SemiBold : FontWeights.Medium;
+        button.Background = selected ? colors.SecondaryContainer : colors.ContainerHighest;
     }
 
     public static Border RowGroupCard(string? sectionTitle, IEnumerable<UIElement> rows, string? footer = null)
@@ -317,7 +397,7 @@ public static class ParkKit
                 FontFamily = ParkTheme.SansFont,
                 FontSize = 13,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = ParkTheme.Brush(c.OnSurfaceVariant),
+                Foreground = c.OnSurfaceVariant,
                 Margin = new Thickness(4, 0, 0, 2),
             });
         }
@@ -331,7 +411,7 @@ public static class ParkKit
                 cardStack.Children.Add(new Border
                 {
                     Height = 1,
-                    Background = ParkTheme.Brush(c.OutlineVariant),
+                    Background = c.OutlineVariant,
                     Margin = new Thickness(16, 0, 16, 0),
                 });
             }
@@ -344,8 +424,8 @@ public static class ParkKit
 
         var card = new Border
         {
-            Background = ParkTheme.Brush(c.Card),
-            BorderBrush = ParkTheme.Brush(c.OutlineVariant),
+            Background = c.Card,
+            BorderBrush = c.OutlineVariant,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(12),
             Child = cardStack,
@@ -359,7 +439,7 @@ public static class ParkKit
                 Text = footer,
                 FontFamily = ParkTheme.SansFont,
                 FontSize = 12,
-                Foreground = ParkTheme.Brush(c.OnSurfaceVariant),
+                Foreground = c.OnSurfaceVariant,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(4, 0, 4, 0),
             });
@@ -384,13 +464,13 @@ public static class ParkKit
             Width = 56,
             Height = 56,
             CornerRadius = new CornerRadius(28),
-            Background = ParkTheme.Brush(c.ContainerHigh),
+            Background = c.ContainerHigh,
             HorizontalAlignment = HorizontalAlignment.Center,
             Child = new FontIcon
             {
                 Glyph = iconGlyph,
                 FontSize = 24,
-                Foreground = ParkTheme.Brush(c.Primary),
+                Foreground = c.Primary,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
             },
@@ -401,7 +481,7 @@ public static class ParkKit
             FontFamily = ParkTheme.SerifFont,
             FontSize = 20,
             FontWeight = FontWeights.SemiBold,
-            Foreground = ParkTheme.Brush(c.OnSurface),
+            Foreground = c.OnSurface,
             HorizontalAlignment = HorizontalAlignment.Center,
             TextAlignment = TextAlignment.Center,
             TextWrapping = TextWrapping.Wrap,
@@ -411,7 +491,7 @@ public static class ParkKit
             Text = subtitle,
             FontFamily = ParkTheme.SansFont,
             FontSize = 13,
-            Foreground = ParkTheme.Brush(c.OnSurfaceVariant),
+            Foreground = c.OnSurfaceVariant,
             HorizontalAlignment = HorizontalAlignment.Center,
             TextAlignment = TextAlignment.Center,
             TextWrapping = TextWrapping.Wrap,

@@ -6,8 +6,9 @@ export function dockerMetadata({event,ref,sha,defaultBranch,image,version,publis
   if(!/^[a-f0-9]{40}$/.test(sha))throw Error('Invalid commit SHA');
   const branch=ref===`refs/heads/${defaultBranch}`;
   const tag=ref.startsWith('refs/tags/')?ref.slice(10):null;
-  const releaseEvent=(event==='push'&&tag!==null)||(event==='workflow_dispatch'&&branch);
-  if(!releaseEvent)throw Error('Docker builds require the version release workflow');
+  const releaseEvent=(event==='push'&&tag!==null)||(event==='workflow_dispatch'&&(branch||tag!==null));
+  const candidateBuild=!publishRequested&&((event==='push'&&ref.startsWith('refs/heads/codex/release-'))||(event==='workflow_dispatch'&&ref.startsWith('refs/heads/')));
+  if(!releaseEvent&&!candidateBuild)throw Error('Docker builds require the version release workflow');
   const publish=publishRequested===true;
   if(!image&&publish)throw Error('Configure the DOCKERHUB_IMAGE repository variable');
   image||='hentai-park/web-check';

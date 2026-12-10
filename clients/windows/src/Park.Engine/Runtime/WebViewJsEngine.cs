@@ -12,6 +12,8 @@ using Park.Engine.Security;
 
 namespace Park.Engine.Runtime;
 
+public delegate Task<bool> ReviewSitePage(Uri page, bool canReadAgain, CancellationToken cancellation);
+
 public sealed record ScriptProbeResult(string Key, SourceManifest Manifest);
 
 /// <summary>
@@ -37,6 +39,18 @@ public sealed class WebViewJsEngine : IAsyncDisposable
     private string? _runtimeSha256;
     private bool _suspended;
     private bool _disposed;
+    private readonly int _ownerThread = Environment.CurrentManagedThreadId;
+    private readonly TaskFactory? _ui = SynchronizationContext.Current is null ? null
+        : new TaskFactory(CancellationToken.None, TaskCreationOptions.DenyChildAttach, TaskContinuationOptions.None,
+            TaskScheduler.FromCurrentSynchronizationContext());
+    private nint _parent;
+    private bool NeedsDispatch => _ui is not null && Environment.CurrentManagedThreadId != _ownerThread;
+
+    public void ChangeParent(nint parent)
+    {
+        _parent = parent;
+        foreach (var runtime in _pool.Values) runtime.ChangeParent(parent);
+    }
 
     private readonly ConcurrentDictionary<string, IsolatedSourceRuntime> _pool = new(StringComparer.Ordinal);
 
@@ -82,7 +96,7 @@ public sealed class WebViewJsEngine : IAsyncDisposable
             if (!string.IsNullOrWhiteSpace(proxy))
             {
                 var normalized = proxy.Contains("://", StringComparison.Ordinal) ? proxy : $"http://{proxy}";
-                opts.AdditionalBrowserArguments = $"--proxy-server=\"{normalized}\" --disable-features=msSmartScreenProtection";
+                opts.AdditionalBrowserArguments = $"--proxy-server=\"{normalized}\"";
             }
             _environment = await CoreWebView2Environment.CreateAsync(
                 browserExecutableFolder: null,
@@ -113,6 +127,7 @@ public sealed class WebViewJsEngine : IAsyncDisposable
     /// </summary>
     public async Task<ScriptProbeResult> ProbeScriptAsync(string scriptCode, nint hostWindowHandle, CancellationToken ct = default)
     {
+        if (NeedsDispatch) return await _ui!.StartNew(() => ProbeScriptAsync(scriptCode, hostWindowHandle, ct), ct).Unwrap();
         if (_disposed || _suspended) throw new SourceError("CANCELLED", "应用正在关闭");
         var env = await EnsureEnvironmentAsync();
         var runtimeJs = await GetRuntimeCodeAsync(ct);
@@ -128,8 +143,10 @@ public sealed class WebViewJsEngine : IAsyncDisposable
         string method,
         object?[] args,
         nint hostWindowHandle,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Action<SourceManifest>? loaded = null, ReviewSitePage? review = null, bool requireCurrentScript = false)
     {
+        if (NeedsDispatch) return await _ui!.StartNew(() => InvokeAsync(sourceKey, scriptCode, initialState, method, args, hostWindowHandle, ct, loaded, review, requireCurrentScript), ct).Unwrap();
         if (_disposed || _suspended) throw new SourceError("CANCELLED", "应用正在关闭");
         await EvictIdleOrOverflowAsync();
 
@@ -139,15 +156,28 @@ public sealed class WebViewJsEngine : IAsyncDisposable
         if (!_pool.TryGetValue(sourceKey, out var runtime))
         {
             runtime = new IsolatedSourceRuntime(sourceKey, sandboxed: false, env, runtimeJs, _http, _cookies, _onPersist);
-            await runtime.LoadAndSetupAsync(scriptCode, initialState, hostWindowHandle, ct);
+            try
+            {
+                await runtime.LoadAndSetupAsync(scriptCode, initialState, _parent == 0 ? hostWindowHandle : _parent, ct);
+                if (_parent != 0) runtime.ChangeParent(_parent);
+            }
+            catch { await runtime.DisposeAsync(); throw; }
             _pool[sourceKey] = runtime;
         }
+        else if (initialState["settings"] is JsonObject settings)
+        {
+            await runtime.ApplySettingsAsync(settings, ct);
+        }
 
-        return await runtime.InvokeMethodAsync(method, args, ct);
+        if (requireCurrentScript && !runtime.MatchesScript(scriptCode))
+            throw new SourceError("CONFIG", "站点脚本已更改，请重新打开资源");
+        loaded?.Invoke(runtime.Manifest);
+        return await runtime.InvokeMethodAsync(method, args, ct, review);
     }
 
     public async Task SuspendAsync()
     {
+        if (NeedsDispatch) { await _ui!.StartNew(SuspendAsync).Unwrap(); return; }
         _suspended = true;
         foreach (var rt in _pool.Values)
             await rt.WaitPendingBridgeCallsAsync();
@@ -157,6 +187,7 @@ public sealed class WebViewJsEngine : IAsyncDisposable
 
     public async Task DisposeRuntimeAsync(string sourceKey)
     {
+        if (NeedsDispatch) { await _ui!.StartNew(() => DisposeRuntimeAsync(sourceKey)).Unwrap(); return; }
         if (_pool.TryRemove(sourceKey, out var rt))
             await rt.DisposeAsync();
     }
@@ -183,12 +214,12 @@ public sealed class WebViewJsEngine : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        if (NeedsDispatch) { await _ui!.StartNew(() => DisposeAsync().AsTask()).Unwrap(); return; }
         _disposed = true;
-        var items = _pool.Values.ToArray();
-        _pool.Clear();
-        foreach (var rt in items)
+        foreach (var (key, runtime) in _pool.ToArray())
         {
-            await rt.DisposeAsync();
+            await runtime.DisposeAsync();
+            _pool.TryRemove(key, out _);
         }
     }
 }
@@ -238,9 +269,29 @@ internal sealed class IsolatedSourceRuntime : IAsyncDisposable
     private readonly Func<string, JsonObject, bool, Task>? _onPersist;
     private readonly ConcurrentDictionary<Task, byte> _bridgeTasks = new();
 
+    private sealed class Invocation(CancellationToken token)
+    {
+        public CancellationToken Token { get; } = token;
+        public Uri? ReadAddress { get; set; }
+        public string? ReadMethod { get; set; }
+        public int Requests { get; set; }
+        public bool Replaying { get; set; }
+    }
+
+    private readonly Dictionary<string, Invocation> _invocations = new(StringComparer.Ordinal);
+    private readonly CancellationTokenSource _lifetime = new();
+
     private CoreWebView2Controller? _controller;
+    internal void ChangeParent(nint window)
+    {
+        if (_controller is not null) _controller.ParentWindow = window;
+    }
     private CoreWebView2? _webView;
     private SourceManifest? _manifest;
+    internal SourceManifest Manifest => _manifest ?? throw new SourceError("CONFIG", "站点未加载");
+    private byte[]? _scriptDigest;
+    internal bool MatchesScript(string code) => _scriptDigest is not null &&
+        _scriptDigest.AsSpan().SequenceEqual(SHA256.HashData(Encoding.UTF8.GetBytes(code)));
     private bool _disposed;
 
     public DateTimeOffset LastUsedUtc { get; private set; } = DateTimeOffset.UtcNow;
@@ -267,11 +318,17 @@ internal sealed class IsolatedSourceRuntime : IAsyncDisposable
     {
         if (_webView is not null) return;
         var opts = _env.CreateCoreWebView2ControllerOptions();
+        // InPrivate 仅控制持久化。同一环境下的不同控制器仍可共享具名 Profile。
+        opts.ProfileName = _sandboxed ? "park_probe" :
+            Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"runtime\0{_sourceKey}")));
         opts.IsInPrivateModeEnabled = true;
 
         _controller = await _env.CreateCoreWebView2ControllerAsync(hostHwnd, opts);
         _controller.IsVisible = false;
         _webView = _controller.CoreWebView2;
+        if (!_webView.Profile.IsInPrivateModeEnabled ||
+            !string.Equals(_webView.Profile.ProfileName, opts.ProfileName, StringComparison.OrdinalIgnoreCase))
+            throw new SourceError("CONFIG", "站点运行环境初始化失败");
 
         // Sync real system WebView2 User-Agent to native HTTP client
         var ua = _webView.Settings.UserAgent;
@@ -353,6 +410,7 @@ internal sealed class IsolatedSourceRuntime : IAsyncDisposable
     public async Task<SourceManifest> LoadAndSetupAsync(string scriptCode, JsonObject state, nint hostHwnd, CancellationToken ct)
     {
         var probed = await LoadAndProbeAsync(scriptCode, hostHwnd, ct);
+        _scriptDigest = SHA256.HashData(Encoding.UTF8.GetBytes(scriptCode));
         if (!string.IsNullOrEmpty(_sourceKey) && !string.Equals(probed.Key, _sourceKey, StringComparison.Ordinal))
         {
             throw new SourceError("CONFIG", "脚本注册的标识与安装记录不一致");
@@ -366,22 +424,61 @@ internal sealed class IsolatedSourceRuntime : IAsyncDisposable
         if (raw is JsonObject updatedManifest)
             _manifest = SourceManifest.FromJson(updatedManifest);
 
+        _appliedSettings = state["settings"]?.ToJsonString() ?? "{}";
         return _manifest!;
     }
 
-    public async Task<JsonNode?> InvokeMethodAsync(string method, object?[] args, CancellationToken ct)
+    private string _appliedSettings = "{}";
+
+    internal async Task ApplySettingsAsync(JsonObject settings, CancellationToken ct)
+    {
+        var json = settings.ToJsonString();
+        if (_appliedSettings == json) return;
+        await EvaluateAsyncPromiseAsync($"Park.updateSettings({JsonSerializer.Serialize(_sourceKey)}, {json})", ct);
+        _appliedSettings = json;
+    }
+
+    public async Task<JsonNode?> InvokeMethodAsync(string method, object?[] args, CancellationToken ct, ReviewSitePage? review)
     {
         LastUsedUtc = DateTimeOffset.UtcNow;
-        var argsJson = JsonSerializer.Serialize(args);
-        var expr = $"Park.invoke({JsonSerializer.Serialize(_sourceKey)}, {JsonSerializer.Serialize(method)}, {argsJson}, undefined)";
-        var envelope = await EvaluateAsyncPromiseAsync(expr, ct) as JsonObject
-                       ?? throw new SourceError("PARSE", "站点返回了无效结果");
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetime.Token, _cookies.Session(_sourceKey));
+        operation.Token.ThrowIfCancellationRequested();
+        var invocation = Guid.NewGuid().ToString("N");
+        var scope = new Invocation(operation.Token);
+        _invocations.Add(invocation, scope);
+        try
+        {
+            var argsJson = JsonSerializer.Serialize(args);
+            var expr = $"Park.invoke({JsonSerializer.Serialize(_sourceKey)}, {JsonSerializer.Serialize(method)}, {argsJson}, {JsonSerializer.Serialize(invocation)})";
+            async Task<JsonNode?> Evaluate()
+            {
+                var envelope = await EvaluateAsyncPromiseAsync(expr, operation.Token) as JsonObject
+                    ?? throw new SourceError("PARSE", "站点返回了无效结果");
+                if (envelope["ok"]?.GetValue<bool>() == true) return envelope["value"];
+                using var errDoc = JsonDocument.Parse(envelope["error"]?.ToJsonString() ?? "{}");
+                throw SourceError.FromJson(errDoc.RootElement);
+            }
 
-        if (envelope["ok"]?.GetValue<bool>() == true)
-            return envelope["value"];
-
-        using var errDoc = JsonDocument.Parse(envelope["error"]?.ToJsonString() ?? "{}");
-        throw SourceError.FromJson(errDoc.RootElement);
+            try { return await Evaluate(); }
+            catch (SourceError error) when (review != null && error.Code == "CONFIRM_REQUIRED" &&
+                Uri.TryCreate(error.Url, UriKind.Absolute, out var page) && page.Scheme == "https" &&
+                page.IsDefaultPort && page.UserInfo.Length == 0 && PublicAddressValidator.HostInDomains(page.IdnHost, Manifest.Domains))
+            {
+                var canRead = scope.Requests == 1 && scope.ReadAddress is { } original &&
+                    original.GetLeftPart(UriPartial.Authority) == page.GetLeftPart(UriPartial.Authority);
+                var accepted = await review(page, canRead, operation.Token);
+                operation.Token.ThrowIfCancellationRequested();
+                if (!accepted || !canRead) throw new SourceError("CANCELLED", "已取消");
+                scope.Replaying = true;
+                scope.Requests = 0;
+                return await Evaluate();
+            }
+        }
+        finally
+        {
+            _invocations.Remove(invocation);
+            operation.Cancel();
+        }
     }
 
     private async Task<JsonNode?> EvaluateAsyncPromiseAsync(string promiseExpression, CancellationToken ct)
@@ -390,36 +487,44 @@ internal sealed class IsolatedSourceRuntime : IAsyncDisposable
         var slotScript = $$"""
             (() => {
               window.__parkEvalSlots = window.__parkEvalSlots || {};
-              window.__parkEvalSlots[{{JsonSerializer.Serialize(callId)}}] = { done: false };
+              const slot = window.__parkEvalSlots[{{JsonSerializer.Serialize(callId)}}] = { done: false };
               Promise.resolve({{promiseExpression}}).then(
-                v => { window.__parkEvalSlots[{{JsonSerializer.Serialize(callId)}}] = { done: true, ok: true, value: v === undefined ? null : v }; },
-                e => { window.__parkEvalSlots[{{JsonSerializer.Serialize(callId)}}] = { done: true, ok: false, error: String(e && e.message || e) }; }
+                v => Object.assign(slot, { done: true, ok: true, value: v ?? null }),
+                e => Object.assign(slot, { done: true, ok: false, error: String(e && e.message || e) })
               );
             })()
             """;
-        await _webView!.ExecuteScriptAsync(slotScript).WaitAsync(ct);
-
-        var pollExpr = $$"""
-            (() => {
-              const s = window.__parkEvalSlots && window.__parkEvalSlots[{{JsonSerializer.Serialize(callId)}}];
-              if (!s || !s.done) return null;
-              delete window.__parkEvalSlots[{{JsonSerializer.Serialize(callId)}}];
-              return s;
-            })()
-            """;
-
-        while (true)
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            var raw = await _webView.ExecuteScriptAsync(pollExpr).WaitAsync(ct);
-            if (!string.IsNullOrEmpty(raw) && raw != "null")
+            await _webView!.ExecuteScriptAsync(slotScript).WaitAsync(ct);
+
+            var pollExpr = $$"""
+                (() => {
+                  const s = window.__parkEvalSlots && window.__parkEvalSlots[{{JsonSerializer.Serialize(callId)}}];
+                  if (!s || !s.done) return null;
+                  delete window.__parkEvalSlots[{{JsonSerializer.Serialize(callId)}}];
+                  return s;
+                })()
+                """;
+
+            while (true)
             {
-                var res = JsonNode.Parse(raw) as JsonObject;
-                if (res?["ok"]?.GetValue<bool>() == true)
-                    return res["value"];
-                throw new SourceError("PARSE", res?["error"]?.GetValue<string>() ?? "站点调用失败");
+                ct.ThrowIfCancellationRequested();
+                var raw = await _webView.ExecuteScriptAsync(pollExpr).WaitAsync(ct);
+                if (!string.IsNullOrEmpty(raw) && raw != "null")
+                {
+                    var res = JsonNode.Parse(raw) as JsonObject;
+                    if (res?["ok"]?.GetValue<bool>() == true)
+                        return res["value"];
+                    throw new SourceError("PARSE", res?["error"]?.GetValue<string>() ?? "站点调用失败");
+                }
+                await Task.Delay(16, ct);
             }
-            await Task.Delay(16, ct);
+        }
+        finally
+        {
+            if (ct.IsCancellationRequested && !_disposed && _webView is not null)
+                await _webView.ExecuteScriptAsync($"delete window.__parkEvalSlots?.[{JsonSerializer.Serialize(callId)}]");
         }
     }
 
@@ -454,7 +559,9 @@ internal sealed class IsolatedSourceRuntime : IAsyncDisposable
                     ["site"] = string.IsNullOrEmpty(_sourceKey) ? "probe" : _sourceKey,
                 };
                 foreach (var p in msgObj.EnumerateObject())
-                    dict[p.Name] = p.Value.ToString();
+                    if (DiagnosticsSanitizer.IsPluginField(p.Name) &&
+                        p.Value.ValueKind is JsonValueKind.String or JsonValueKind.Number)
+                        dict[p.Name] = p.Value.ToString();
                 AppLog.Instance.Record(dict);
             }
             return;
@@ -513,7 +620,35 @@ internal sealed class IsolatedSourceRuntime : IAsyncDisposable
     {
         var domains = _manifest?.Domains ?? [];
         var mode = _manifest?.NetworkMode ?? "auto";
-        var resp = await _http.SendSourceRequestAsync(_sourceKey, domains, mode, payload, CancellationToken.None);
+        Invocation? scope = null;
+        if (payload.TryGetProperty("invocation", out var id) &&
+            (id.ValueKind != JsonValueKind.String || !_invocations.TryGetValue(id.GetString()!, out scope)))
+            throw new SourceError("CANCELLED", "请求已取消");
+        if (scope == null && _invocations.Values.Any(active => active.Replaying))
+            throw new SourceError("BLOCKED", "访问受限");
+        var cancellation = scope?.Token ?? _lifetime.Token;
+        cancellation.ThrowIfCancellationRequested();
+        Uri? originalRead = null;
+        if (scope != null)
+        {
+            var method = payload.TryGetProperty("method", out var verb) ? verb.GetString()?.ToUpperInvariant() : "GET";
+            var readOnly = method is "GET" or "HEAD" && !new[] { "body", "json", "form", "multipart", "bodyBase64", "connectAddress" }
+                .Any(k => payload.TryGetProperty(k, out var value) && value.ValueKind != JsonValueKind.Null);
+            Uri.TryCreate(payload.GetProperty("url").GetString(), UriKind.Absolute, out var address);
+            scope.Requests++;
+            if (scope.Replaying && (!readOnly || scope.Requests != 1 || address != scope.ReadAddress || method != scope.ReadMethod))
+                throw new SourceError("BLOCKED", "访问受限");
+            if (!scope.Replaying)
+            {
+                originalRead = readOnly ? address : null;
+                scope.ReadMethod = method;
+            }
+        }
+        var resp = await _http.SendSourceRequestAsync(_sourceKey, domains, mode, payload, cancellation,
+            replay: scope?.Replaying == true);
+        if (scope != null && originalRead != null && Uri.TryCreate(resp.FinalUrl, UriKind.Absolute, out var final) &&
+            originalRead.GetLeftPart(UriPartial.Authority) == final.GetLeftPart(UriPartial.Authority))
+            scope.ReadAddress = originalRead;
         return new
         {
             status = resp.Status,
@@ -569,6 +704,7 @@ internal sealed class IsolatedSourceRuntime : IAsyncDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _lifetime.Cancel();
         await WaitPendingBridgeCallsAsync();
         if (_webView is not null)
         {
@@ -577,5 +713,6 @@ internal sealed class IsolatedSourceRuntime : IAsyncDisposable
         }
         _controller?.Close();
         _controller = null;
+        _lifetime.Dispose();
     }
 }

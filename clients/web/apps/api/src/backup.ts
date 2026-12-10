@@ -1,14 +1,16 @@
-import {nativeSections,webSections} from './native-backup.js';
-import {preferenceDefinitions,validatePreferences,workCollectionResourceKey} from '@hentai-park/domain-model';
+import {validatePreferences,workCollectionResourceKey,subscriptionResourceKey} from '@hentai-park/domain-model';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { createHash,randomUUID } from 'node:crypto';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { validateManifest,isSourceKey,sourceContract } from '@hentai-park/source-contract';
 import type {PluginManifest} from '@hentai-park/source-contract';
+import {normalizeConnectionEndpoint,validateConnectionSecrets} from './tavern-connections.js';
 import {validateWorldbookTermPack} from './worldbook-terms.js';
 import {tavernSettings as validateTavernConfiguration} from './tavern-prompt.js';
 type Row = Record<string, unknown>;
+export interface TavernConnectionSecretSnapshot {connection_id:string;api_key:string;key_endpoint:string;updated_at:string;version:number;}
+export interface PreparedTavernConnectionSecret {connection_id:string;secret_cipher:string;key_endpoint:string;updated_at:string;version:number;}
 type Validator = (value: unknown, field: string) => SQLInputValue;
 type Table = {
     table: string;
@@ -20,8 +22,8 @@ const maxRows = 100000;
 const sensitive = /(?:password|passwd|secret|credential|authorization|cookie|token|api[_-]?key|private[_-]?key|appLockHash|session)/i;
 const transient = /^(?:mediaAuthorization|mediaToken|signedUrl|signature|hls|lease|leaseOwner|leaseGeneration|verificationHtml|contentBase64|packagePath|pluginPath|script|bodyBase64|__proto__|constructor|prototype)$/i;
 function invalid(field: string): never { throw Object.assign(new Error(`Invalid backup field: ${field}`), { statusCode: 400, code: 'BAD_REQUEST', causeCategory: 'validation', retryable: false }); }
-function object(value: unknown, field: string): Row {
-    if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length > 256)
+function object(value: unknown, field: string, keyLimit = 256): Row {
+    if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length > keyLimit)
         invalid(field);
     return value as Row;
 }
@@ -135,20 +137,19 @@ function jsonValue(value: unknown, field: string, allowSecrets = false): string 
     return JSON.stringify(clean(parsed, field, false, allowSecrets));
 }
 const json: Validator = (value, field) => jsonValue(value, field);
-// A card is a user-owned document, including extensions and original JSON whitespace.
-const cardJson:Validator=(value,field)=>{
-    if(typeof value!=='string'||Buffer.byteLength(value)>20*1024*1024)invalid(field);
-    try { object(JSON.parse(value),field); } catch { invalid(field); }
-    return value;
-};
 const tavernSettings:Validator=(value,field)=>{
     if(typeof value!=='string'||Buffer.byteLength(value)>128000)invalid(field);let parsed:Row;try{parsed=object(JSON.parse(value),field);}catch{invalid(field);}
     const allowed=['userName','persona','memory','notes','tags','systemPrompt','castIds','speakerId','title','parentId','worldbookIds','contextTokens','maxTokens','temperature'];if(Object.keys(parsed).some(key=>!allowed.includes(key)))invalid(field);
     for(const key of ['userName','persona','systemPrompt','memory'])if(parsed[key]!==undefined&&(typeof parsed[key]!=='string'||String(parsed[key]).length>(key==='userName'?256:20000)||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(String(parsed[key]))))invalid(field);
     if(parsed.worldbookIds!==undefined&&(!Array.isArray(parsed.worldbookIds)||parsed.worldbookIds.length>100||parsed.worldbookIds.some(id=>typeof id!=='string'||!id||id.length>512)))invalid(field);
-    for(const key of ['contextTokens','maxTokens','temperature'])delete parsed[key];
+    for(const key of ['contextTokens','maxTokens'])if(parsed[key]!==undefined&&(!Number.isSafeInteger(parsed[key])||Number(parsed[key])<1||Number(parsed[key])>2000000))invalid(field);
+    if(parsed.temperature!==undefined&&(typeof parsed.temperature!=='number'||!Number.isFinite(parsed.temperature)||parsed.temperature<0||parsed.temperature>2))invalid(field);
     try{return JSON.stringify(validateTavernConfiguration(parsed));}catch{invalid(field);}
 };
+const connectionId:Validator=(value,field)=>text(value,field,128)||invalid(field);
+const connectionEndpoint:Validator=(value,field)=>{try{return normalizeConnectionEndpoint(value);}catch{invalid(field);}};
+const bindingEndpoint:Validator=(value,field)=>value===''?'':connectionEndpoint(value,field);
+const connectionKey:Validator=(value,field)=>{const key=text(value,field,4096);if(/[\r\n\t]/.test(key))invalid(field);return key;};
 const bounded=(min:number,max:number,whole=true):Validator=>(value,field)=>{if(typeof value!=='number'||!Number.isFinite(value)||value<min||value>max||whole&&!Number.isSafeInteger(value))invalid(field);return value;};
 const termPayload:Validator=(value,field)=>{if(typeof value!=='string'||Buffer.byteLength(value)>8*1024*1024)invalid(field);try{return JSON.stringify(validateWorldbookTermPack(JSON.parse(value)));}catch{invalid(field);}};
 const capabilities: Validator = (value, field) => {
@@ -176,59 +177,53 @@ const manifest: Validator = (value, field) => {
     return JSON.stringify(parsed);
 };
 const common = { updated_at: timestamp, version: integer };
+const readerModes = ['vertical', 'leftToRight', 'rightToLeft'];
 const tables: Record<string, Table> = {
     sourceRegistry: { table: 'source_registry', key: ['source'], updated: 'updated_at', fields: { source, manifest_json: manifest, enabled: bool, updated_at: timestamp } },
     sourceSettings: { table: 'source_settings', key: ['source'], updated: 'updated_at', fields: { source, settings_json: json, updated_at: timestamp } },
-        works: { table: 'works', key: ['source', 'work_id'], updated: 'updated_at', fields: { source, work_id: identifier, title: (v, f) => text(v, f, 2048) || invalid(f), cover: nullable(stableUrl), media_kind: enumOf([...sourceContract.mediaKinds]), category: required, source_category: nullable(string), summary: nullable(string), source_url: stableUrl, capability_json: capabilities, source_version: nullable(string), content_updated_at:nullable(timestamp), ...common, metadata_json: json } },
+        works: { table: 'works', key: ['source', 'work_id'], updated: 'updated_at', fields: { source, work_id: identifier, reader_mode: nullable(enumOf(readerModes)), title: (v, f) => text(v, f, 2048) || invalid(f), cover: nullable(stableUrl), media_kind: enumOf([...sourceContract.mediaKinds]), category: required, source_category: nullable(string), summary: nullable(string), source_url: stableUrl, capability_json: capabilities, source_version: nullable(string), content_updated_at:nullable(timestamp), ...common, metadata_json: json } },
     chapters: { table: 'chapters', key: ['source', 'work_id', 'chapter_id'], fields: {text_offset:nullable(integer),node_type:nullable(enumOf(['audio','video','subtitle','image','script','other'])),node_metadata_json:json, source, work_id: identifier, chapter_id: identifier, title: (v, f) => text(v, f, 2048) || invalid(f), sort: number, read_state: enumOf(['unread', 'reading', 'read']), page_progress: nullable(integer), video_position: nullable(number), duration: nullable(number), progress_updated_at: nullable(timestamp), version: integer } },
     categories: { table: 'categories', key: ['id'], updated: 'updated_at', fields: { id: identifier, name: required, sort:number, created_at: timestamp, ...common } },
     history: { table: 'history', key: ['scope_key'], updated: 'updated_at', fields: { source, work_id: identifier, chapter_id: nullable(identifier), chapter_title: nullable(string), page: nullable(integer), page_count: nullable(integer), position: nullable(number), updated_at: timestamp, scope_key: resource } },
     novelNotes:{table:'novel_notes',key:['id'],updated:'updated_at',fields:{id:identifier,source,work_id:identifier,chapter_id:identifier,offset:integer,end_offset:integer,quote:string,note:string,bookmark:bool,...common}},
-    tavernAssets:{table:'tavern_assets',key:['asset_id'],updated:'updated_at',fields:{asset_id:identifier,source,work_id:identifier,kind:enumOf(['character','lorebook']),format:enumOf(['json','png']),data_json:cardJson,...common}},
-    tavernEdits:{table:'tavern_edits',key:['revision'],updated:'updated_at',fields:{revision:identifier,asset_id:identifier,updated_at:timestamp,content_json:cardJson}},
+    tavernAssets:{table:'tavern_assets',key:['asset_id'],updated:'updated_at',fields:{asset_id:identifier,source,work_id:identifier,kind:enumOf(['character','lorebook']),format:enumOf(['json','png']),data_json:json,...common}},
+    tavernEdits:{table:'tavern_edits',key:['revision'],updated:'updated_at',fields:{revision:identifier,asset_id:identifier,updated_at:timestamp,content_json:json}},
     tavernConversations:{table:'tavern_conversations',key:['conversation_id'],updated:'updated_at',fields:{conversation_id:identifier,asset_id:identifier,messages_json:json,settings_json:tavernSettings,...common}},
+    tavernConnections:{table:'tavern_connections',key:['connection_id'],updated:'updated_at',fields:{connection_id:connectionId,endpoint:connectionEndpoint,model:(value,field)=>text(value,field,200).trim()||invalid(field),temperature:bounded(0,2,false),max_tokens:bounded(1,32768),context_tokens:bounded(1024,2000000),updated_at:timestamp,version:bounded(1,Number.MAX_SAFE_INTEGER)}},
     worldbookTerms:{table:'worldbook_term_packs',key:['locale'],updated:'updated_at',fields:{locale:enumOf(['zh-Hans','zh-Hant','en','ja','ko','es','ru','ar']),pack_version:required,payload_json:termPayload,updated_at:timestamp,version:bounded(1,Number.MAX_SAFE_INTEGER)}},
+    tavernConnectionSecrets:{table:'tavern_connections',key:['connection_id'],updated:'updated_at',fields:{connection_id:connectionId,api_key:connectionKey,key_endpoint:bindingEndpoint,updated_at:timestamp,version:bounded(1,Number.MAX_SAFE_INTEGER)}},
     library: { table: 'work_collections', key: ['source', 'work_id'], updated: 'updated_at', fields: { source, work_id: identifier, favorite: bool, favorited_at: nullable(timestamp), category_ids_json: json, ...common, resource_key: resource } },
-    subscriptions: { table: 'subscriptions', key: ['subscription_id'], updated: 'updated_at', fields: { label: nullable(string), subscription_id: identifier, source, dimension: identifier, target: subscriptionTarget, resource_key: resource, enabled: bool, notify: bool, baseline: nullable(string), last_success: nullable(timestamp), next_due: nullable(timestamp), failures: integer, context_hash: nullable(string), deleted_at:nullable(timestamp), ...common } },
+    subscriptions: { table: 'subscriptions', key: ['subscription_id'], updated: 'updated_at', fields: { subscription_id: identifier, source, dimension: identifier, target: subscriptionTarget, resource_key: resource, enabled: bool, notify: bool, baseline: nullable(string), last_success: nullable(timestamp), next_due: nullable(timestamp), failures: integer, context_hash: nullable(string), deleted_at:nullable(timestamp), ...common } },
     subscriptionSeen: { table: 'subscription_seen', key: ['subscription_id', 'content_id'], fields: { subscription_id: identifier, content_id: required, observed_at: timestamp, content_version: nullable(string) } },
     subscriptionEvents: { table: 'subscription_events', key: ['event_id'], fields: { event_id: identifier, subscription_id: identifier, content_id: required, observed_at: timestamp, content_version: nullable(string), payload_json: nullable(json),content_key:nullable(string) } },
     subscriptionEventTargets:{table:'subscription_event_targets',key:['event_id','subscription_id'],fields:{event_id:identifier,subscription_id:identifier}},
     eventReadStates: { table: 'event_read_states', key: ['event_id'], fields: { event_id: identifier, read_at: timestamp } },
     settings: { table: 'app_settings', key: ['key'], updated: 'updated_at', fields: { key: identifier, value_json: json, updated_at: timestamp } },
     accounts: { table: 'source_accounts', key: ['source'], updated: 'updated_at', fields: { source, account_json: (value, field) => jsonValue(value, field, true), updated_at: timestamp } },
-    downloads: { table: 'download_tasks', key: ['task_id'], fields: { recording_json:nullable(json),task_id: resource, source, work_id: identifier, chapter_id: identifier, variant, resource_key: resource, idempotency_key: resource, status: enumOf(['queued', 'running', 'paused', 'completed', 'failed', 'cancelling', 'cancelled']), completed_count: integer, total_count: integer, bytes: integer, speed: nullable(number), failure_code: nullable(required), retry_count: integer, recoverable: bool, created_at: timestamp, ...common } },
+    downloads: { table: 'download_tasks', key: ['task_id'], fields: { line_key:nullable((value,field)=>typeof value==='string' && /^[0-9a-f]{64}$/.test(value) ? value : invalid(field)),recording_json:nullable(json),task_id: resource, source, work_id: identifier, chapter_id: identifier, variant, resource_key: resource, idempotency_key: resource, status: enumOf(['queued', 'running', 'paused', 'completed', 'failed', 'cancelling', 'cancelled']), completed_count: integer, total_count: integer, bytes: integer, speed: nullable(number), failure_code: nullable(required), retry_count: integer, recoverable: bool, created_at: timestamp, ...common } },
 };
-const portableSetting = (key: unknown) => (!['onboardingCompleted','appLockAfter'].includes(String(key)) && Object.hasOwn(preferenceDefinitions, String(key))) ||
-    ['blockedAuthors','blockedWorks','blockedWords','incognito','coverBlur','contentTranslationEnabled','hidePreviews','subscriptionsEnabled','homeSourceOrder','homeHiddenSources'].includes(String(key));
-const defaults = ['sourceRegistry', 'sourceSettings', 'works', 'chapters', 'categories', 'history', 'novelNotes', 'tavernAssets', 'tavernEdits', 'tavernConversations','worldbookTerms', 'library', 'subscriptions', 'subscriptionSeen', 'subscriptionEvents', 'subscriptionEventTargets', 'eventReadStates', 'settings'];
-const localModelPartitions = new Set(['tavernConnections', 'tavernConnectionSecrets']);
-function portableBackup(input: Row): Row {
-    const backup = { ...input };
-    for (const name of localModelPartitions) delete backup[name];
-    if (backup.manifest) {
-        const manifest = object(backup.manifest, 'manifest');
-        backup.manifest = { ...manifest, ...(manifest.includes === undefined ? {} : { includes: includes(manifest.includes) }) };
-    }
-    if (Array.isArray(backup.settings)) backup.settings = backup.settings.filter(row => portableSetting(row?.key));
-    if (Array.isArray(backup.tavernConversations)) {
-        backup.tavernConversations = backup.tavernConversations.map(value => {
-            const row = object(value, 'tavernConversations');
-            return { ...row, settings_json: tavernSettings(row.settings_json, 'tavernConversations.settings_json') };
-        });
-    }
-    return backup;
-}
+const defaults = ['sourceRegistry', 'sourceSettings', 'works', 'chapters', 'categories', 'history', 'novelNotes', 'tavernAssets', 'tavernEdits', 'tavernConversations','tavernConnections','worldbookTerms', 'library', 'subscriptions', 'subscriptionSeen', 'subscriptionEvents', 'subscriptionEventTargets', 'eventReadStates', 'settings'];
 function includes(value: unknown): string[] {
-    if (!Array.isArray(value) || value.length > 32 || value.some(item => typeof item !== 'string' || !Object.hasOwn(tables,item) && !localModelPartitions.has(item) && item !== 'cookies') || new Set(value).size !== value.length)
+    if (!Array.isArray(value) || value.length > 32 || value.some(item => typeof item !== 'string' || !(item in tables) && item !== 'cookies') || new Set(value).size !== value.length)
         invalid('include');
-    return value.filter(name => !localModelPartitions.has(name));
+    return value as string[];
 }
 function fieldsRow(row: Row, descriptor: Table, name: string): Row {
+    if (name === 'works' && !Object.hasOwn(row, 'reader_mode') && typeof row.metadata_json === 'string') {
+        let metadata: Row;
+        try { metadata = object(JSON.parse(row.metadata_json), 'works.metadata_json'); }
+        catch { return invalid('works.metadata_json'); }
+        if (Object.hasOwn(metadata, 'localReaderMode')) {
+            const { localReaderMode, ...content } = metadata;
+            row = { ...row, reader_mode: localReaderMode, metadata_json: JSON.stringify(content) };
+        }
+    }
     const fields = Object.keys(descriptor.fields);
     if (Object.keys(row).some(key => !fields.includes(key)))
         invalid(name);
     const result: Row = {};
     for (const field of fields) {
+        if (!(field in row) && (name === 'works' && field === 'reader_mode' || name === 'downloads' && field === 'line_key')) continue;
         if (!(field in row))
             invalid(`${name}.${field}`);
         result[field] = descriptor.fields[field]!(row[field], `${name}.${field}`);
@@ -249,6 +244,7 @@ function checkReferences(db: DatabaseSync, name: string, row: Row) {
         require('source_registry', ['source'], [row.source]);
     if(name==='sourceSettings'){const manifest=JSON.parse(String(db.prepare('SELECT manifest_json FROM source_registry WHERE source=?').get(String(row.source))!.manifest_json));ordinarySourceSettings(manifest,JSON.parse(String(row.settings_json)));}
     if(name==='tavernConversations'||name==='tavernEdits')require('tavern_assets',['asset_id'],[row.asset_id]);
+    if(name==='tavernConnectionSecrets')require('tavern_connections',['connection_id'],[row.connection_id]);
     if(name==='worldbookTerms'){const payload=JSON.parse(String(row.payload_json));if(payload.locale!==row.locale||payload.version!==row.pack_version)invalid('worldbookTerms.identity');}
     if(name==='novelNotes')require('chapters',['source','work_id','chapter_id'],[row.source,row.work_id,row.chapter_id]);
     if (['chapters', 'history', 'library', 'downloads'].includes(name))
@@ -284,18 +280,9 @@ function checkReferences(db: DatabaseSync, name: string, row: Row) {
         require('domain_events', ['event_id'], [row.event_id]);
 }
 function upsert(db: DatabaseSync, descriptor: Table, row: Row) {
-    if(descriptor.table === 'worldbook_term_packs'){
+    if(['worldbook_term_packs','tavern_connections'].includes(descriptor.table)){
         const key=descriptor.key[0]!,prior=db.prepare(`SELECT * FROM ${descriptor.table} WHERE ${key}=?`).get(String(row[key]));
         if(prior&&String(row.updated_at)>=String(prior.updated_at)){const changed=Object.keys(descriptor.fields).some(field=>![key,'version','updated_at'].includes(field)&&row[field]!==prior[field]);row.version=Math.max(Number(row.version),Number(prior.version)+(changed?1:0));}
-    }
-    if (descriptor.table === 'tavern_conversations') {
-        const prior = db.prepare('SELECT settings_json FROM tavern_conversations WHERE conversation_id=?').get(String(row.conversation_id));
-        if (prior) {
-            const local = JSON.parse(String(prior.settings_json));
-            const settings = JSON.parse(String(row.settings_json));
-            for (const key of ['temperature','maxTokens','contextTokens']) if (local[key] !== undefined) settings[key]=local[key];
-            row.settings_json=JSON.stringify(settings);
-        }
     }
     if (descriptor.table === 'chapters') {
         const prior = db.prepare('SELECT * FROM chapters WHERE source=? AND work_id=? AND chapter_id=?').get(String(row.source), String(row.work_id), String(row.chapter_id)) as Row | undefined;
@@ -314,16 +301,24 @@ function upsert(db: DatabaseSync, descriptor: Table, row: Row) {
         if (prior)
             return;
     }
-    const columns = Object.keys(descriptor.fields);
+    const columns = Object.keys(descriptor.fields).filter(column => Object.hasOwn(row, column));
     const update = columns.filter(column => !descriptor.key.includes(column));
     const where = descriptor.updated ? ` WHERE excluded.${descriptor.updated}>=${descriptor.table}.${descriptor.updated}` : '';
     const conflict=update.length?`DO UPDATE SET ${update.map(column => `${column}=excluded.${column}`).join(',')}${where}`:'DO NOTHING';
     db.prepare(`INSERT INTO ${descriptor.table}(${columns.join(',')}) VALUES(${columns.map(() => '?').join(',')}) ON CONFLICT(${descriptor.key.join(',')}) ${conflict}`).run(...columns.map(column => row[column]) as SQLInputValue[]);
 }
-export function exportBackup(db: DatabaseSync, include: string[] = defaults, privateSnapshots?:Record<string,Row>,sourceSettingsSnapshots?:Record<string,{settings:Row;updatedAt:string}>): Row {
+export function exportBackup(db: DatabaseSync, include: string[] = defaults, privateSnapshots?:Record<string,Row>,sourceSettingsSnapshots?:Record<string,{settings:Row;updatedAt:string}>,connectionSecretSnapshots?:TavernConnectionSecretSnapshot[]): Row {
     const selected = includes(include);
     const payload: Row = { manifest: { format: 'hentai-park-web-backup', version: 1, createdAt: new Date().toISOString(), includes: selected } };
+    const downloadLines: Record<string,string> = Object.create(null);
     for (const name of selected) {
+        if(name==='tavernConnectionSecrets'){
+            const stored=db.prepare('SELECT connection_id,secret_cipher FROM tavern_connections').all();
+            if(connectionSecretSnapshots===undefined&&stored.some(row=>Boolean(row.secret_cipher)))invalid('tavernConnectionSecrets.snapshotRequired');
+            const rows=(connectionSecretSnapshots??[]).map((row,index)=>fieldsRow(row as unknown as Row,tables[name]!,name+'['+index+']'));
+            try{validateConnectionSecrets(rows);}catch{invalid(name);}
+            const ids=new Set(rows.map(row=>String(row.connection_id)));if(stored.some(row=>Boolean(row.secret_cipher)&&!ids.has(String(row.connection_id)))||rows.some(row=>!stored.some(record=>record.connection_id===row.connection_id)))invalid('tavernConnectionSecrets.snapshot');payload[name]=rows;continue;
+        }
         if (name === 'cookies') {
             const rows=privateSnapshots?Object.entries(privateSnapshots).map(([source,state])=>({source,account_json:JSON.stringify(state),updated_at:new Date().toISOString()})):db.prepare('SELECT * FROM source_accounts').all() as unknown as Row[];
             payload.cookies = rows.flatMap(row => { const account = object(JSON.parse(String(row.account_json)), 'account'); return account.cookies === undefined ? [] : [{ source: row.source, cookies: clean(account.cookies, 'cookies', true, true), updated_at: row.updated_at }]; });
@@ -331,11 +326,10 @@ export function exportBackup(db: DatabaseSync, include: string[] = defaults, pri
         }
         const descriptor = tables[name]!;
         const rows:Row[] = name==='accounts'&&privateSnapshots?Object.entries(privateSnapshots).map(([source,state])=>({source,account_json:JSON.stringify(state),updated_at:new Date().toISOString()})):name==='sourceSettings'&&sourceSettingsSnapshots?Object.entries(sourceSettingsSnapshots).map(([source,state])=>({source,settings_json:JSON.stringify(state.settings),updated_at:state.updatedAt})):db.prepare(`SELECT ${Object.keys(descriptor.fields).join(',')} FROM ${descriptor.table}`).all() as unknown as Row[];
-        payload[name] = rows.filter(row => name !== 'settings' || portableSetting(row.key)).filter(row => name !== 'eventReadStates' || !!db.prepare('SELECT 1 FROM subscription_events WHERE event_id=?').get(String(row.event_id))).map(row => {
+        payload[name] = rows.filter(row => name !== 'settings' || !String(row.key).startsWith('__') && !sensitive.test(String(row.key))).filter(row => name !== 'eventReadStates' || !!db.prepare('SELECT 1 FROM subscription_events WHERE event_id=?').get(String(row.event_id))).map(row => {
             const result:Row = { ...row };
             if(name==='sourceSettings'){const manifest=JSON.parse(String(db.prepare('SELECT manifest_json FROM source_registry WHERE source=?').get(String(row.source))?.manifest_json??'null'));if(!manifest)invalid('sourceSettings.source');result.settings_json=JSON.stringify(ordinarySourceSettings(manifest,JSON.parse(String(row.settings_json)),true));}
             for (const [key, value] of Object.entries(result)) {
-                if ((name==='tavernAssets' && key==='data_json') || (name==='tavernEdits' && key==='content_json')) continue;
                 if (key.endsWith('_json') && value !== null) {
                     let parsed = JSON.parse(String(value));
                     if (name === 'accounts') {
@@ -359,18 +353,39 @@ export function exportBackup(db: DatabaseSync, include: string[] = defaults, pri
                     }
                 }
             }
-            return fieldsRow(result, descriptor, name);
+            const validated = fieldsRow(result, descriptor, name);
+            if (name === 'works') {
+                // The portable v1 work envelope already has an extensible metadata object.
+                const { reader_mode, ...work } = validated;
+                const metadata = JSON.parse(String(work.metadata_json));
+                return { ...work, metadata_json: JSON.stringify({ ...metadata, localReaderMode: reader_mode }) };
+            }
+            if (name === 'downloads') {
+                if (typeof validated.line_key === 'string') downloadLines[String(validated.task_id)] = validated.line_key;
+                delete validated.line_key;
+            }
+            return validated;
         });
     }
+    if (Object.keys(downloadLines).length) (payload.manifest as Row).downloadLines = downloadLines;
     return payload;
 }
-function mergeBackup(db: DatabaseSync, value: unknown, observe?: (name:string,before:Row|undefined,incoming:Row,after:Row|undefined,remapped:boolean)=>void): {
+function connectionPreparations(rows:Row[],input:PreparedTavernConnectionSecret[]|undefined){
+    try{validateConnectionSecrets(rows);}catch{invalid('tavernConnectionSecrets');}
+    if(!rows.length){if(input?.length)invalid('tavernConnectionSecrets.preparation');return new Map<string,PreparedTavernConnectionSecret>();}
+    if(!Array.isArray(input)||input.length!==rows.length)invalid('tavernConnectionSecrets.preparation');
+    const prepared=new Map<string,PreparedTavernConnectionSecret>();
+    for(const item of input){const row=object(item,'tavernConnectionSecrets.preparation');if(Object.keys(row).some(key=>!['connection_id','secret_cipher','key_endpoint','updated_at','version'].includes(key)))invalid('tavernConnectionSecrets.preparation');const plain=rows.find(value=>value.connection_id===row.connection_id);if(!plain||prepared.has(String(row.connection_id))||row.key_endpoint!==plain.key_endpoint||row.updated_at!==plain.updated_at||row.version!==plain.version||typeof row.secret_cipher!=='string'||row.secret_cipher.length>32768||Boolean(row.secret_cipher)!==Boolean(plain.api_key))invalid('tavernConnectionSecrets.preparation');
+        if(row.secret_cipher){try{const cipher=object(JSON.parse(row.secret_cipher),'cipher');if(Object.keys(cipher).some(key=>!['iv','tag','data'].includes(key))||typeof cipher.iv!=='string'||typeof cipher.tag!=='string'||typeof cipher.data!=='string'||Buffer.from(cipher.iv,'base64').length!==12||Buffer.from(cipher.tag,'base64').length!==16||!Buffer.from(cipher.data,'base64').length)invalid('cipher');}catch{invalid('tavernConnectionSecrets.cipher');}}
+        prepared.set(String(row.connection_id),row as unknown as PreparedTavernConnectionSecret);
+    }return prepared;
+}
+function mergeBackup(db: DatabaseSync, value: unknown, observe?: (name:string,before:Row|undefined,incoming:Row,after:Row|undefined,remapped:boolean)=>void,connectionSecrets?:PreparedTavernConnectionSecret[]): {
     imported: true;
-    skipped: string[];
     counts: Record<string, number>;
     restoredSourcesDisabled: boolean;
 } {
-    const backup = portableBackup(object(value, 'backup'));
+    const backup = object(value, 'backup');
     const manifestValue = object(backup.manifest, 'manifest');
     if (manifestValue.format !== 'hentai-park-web-backup' || manifestValue.version !== 1)
         invalid('manifest');
@@ -383,6 +398,8 @@ function mergeBackup(db: DatabaseSync, value: unknown, observe?: (name:string,be
             invalid('manifest.includes');
     }
     const prepared: Record<string, Row[]> = {};
+    const downloadLines = new Map(Object.entries(object(manifestValue.downloadLines === undefined ? {} : manifestValue.downloadLines, 'manifest.downloadLines', maxRows)));
+    if (downloadLines.size && !selected.includes('downloads')) invalid('manifest.downloadLines');
     let total = 0;
     for (const name of selected) {
         const rows = backup[name];
@@ -397,7 +414,7 @@ function mergeBackup(db: DatabaseSync, value: unknown, observe?: (name:string,be
                 return { source: source(row.source, 'cookies.source'), cookies: clean(row.cookies, 'cookies', false, true), updated_at: timestamp(row.updated_at, 'cookies.updated_at') };
             }
             const descriptor = tables[name]!;
-            const result = fieldsRow(name==='subscriptions' ? {label:null,...row} : row, descriptor, name);
+            const result = fieldsRow(row, descriptor, name);
             if (name === 'settings' && (String(result.key).startsWith('__') || sensitive.test(String(result.key))))
                 invalid('settings.key');
             const identity = JSON.stringify(descriptor.key.map(key => result[key]));
@@ -411,6 +428,13 @@ function mergeBackup(db: DatabaseSync, value: unknown, observe?: (name:string,be
                 result.enabled = 0;
             }
             if (name === 'downloads') {
+                const id = String(result.task_id);
+                if (downloadLines.has(id)) {
+                    const line = downloadLines.get(id);
+                    if (typeof line !== 'string') invalid('manifest.downloadLines');
+                    result.line_key = tables.downloads!.fields.line_key!(line, 'manifest.downloadLines');
+                    downloadLines.delete(id);
+                }
                 result.status = result.status === 'cancelled' ? 'cancelled' : 'failed';
                 result.failure_code = 'BACKUP_FILES_NOT_INCLUDED';
                 result.recoverable = result.recording_json===null?1:0;
@@ -421,6 +445,8 @@ function mergeBackup(db: DatabaseSync, value: unknown, observe?: (name:string,be
             return result;
         });
     }
+    if (downloadLines.size) invalid('manifest.downloadLines');
+    const encrypted=connectionPreparations(prepared.tavernConnectionSecrets??[],connectionSecrets);
     const counts: Record<string, number> = {};
     const savepoint = `backup_${randomUUID().replaceAll('-', '')}`;
     db.exec(`SAVEPOINT ${savepoint}`);
@@ -449,14 +475,18 @@ function mergeBackup(db: DatabaseSync, value: unknown, observe?: (name:string,be
             counts[name] = 0;
             for (const row of rows) {
                 const before=observe?mergeSnapshot(db,name,row):undefined;
-                const incoming=observe?structuredClone(row):undefined;
+                const incoming=observe?structuredClone(name==='tavernConnectionSecrets'?encrypted.get(String(row.connection_id))! as unknown as Row:row):undefined;
                 checkReferences(db, name, row);
                 if (name === 'subscriptionEvents') {
                     const existing = db.prepare('SELECT aggregate_type,aggregate_id FROM domain_events WHERE event_id=?').get(String(row.event_id)) as Row | undefined;
                     if (existing && (existing.aggregate_type !== 'subscription' || existing.aggregate_id !== row.subscription_id))
                         invalid('subscriptionEvents.event_id');
                 }
-                if (name === 'cookies') {
+                if(name==='tavernConnectionSecrets'){
+                    const secret=encrypted.get(String(row.connection_id))!;
+                    db.prepare('UPDATE tavern_connections SET secret_cipher=?,key_endpoint=?,updated_at=?,version=MAX(version,?)+1 WHERE connection_id=? AND updated_at<=?').run(secret.secret_cipher,secret.key_endpoint,secret.updated_at,secret.version,secret.connection_id,secret.updated_at);
+                }
+                else if (name === 'cookies') {
                     const prior = db.prepare('SELECT account_json FROM source_accounts WHERE source=?').get(String(row.source)) as Row | undefined;
                     const account = prior ? object(JSON.parse(String(prior.account_json)), 'account') : {};
                     db.prepare('INSERT INTO source_accounts(source,account_json,updated_at) VALUES(?,?,?) ON CONFLICT(source) DO UPDATE SET account_json=excluded.account_json,updated_at=excluded.updated_at').run(String(row.source), JSON.stringify({ ...account, cookies: row.cookies }), String(row.updated_at));
@@ -481,7 +511,7 @@ function mergeBackup(db: DatabaseSync, value: unknown, observe?: (name:string,be
             db.prepare("INSERT INTO app_settings(key,value_json,updated_at) VALUES('__version',?,?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at").run(JSON.stringify(version), new Date().toISOString());
         }
         db.exec(`RELEASE ${savepoint}`);
-        return { imported: true, skipped: Array.isArray(manifestValue.skipped) ? manifestValue.skipped.filter((v):v is string=>typeof v==='string' && /^[a-zA-Z.]{1,48}$/.test(v)) : [], counts, restoredSourcesDisabled: !!prepared.sourceRegistry?.length };
+        return { imported: true, counts, restoredSourcesDisabled: !!prepared.sourceRegistry?.length };
     }
     catch (error) {
         db.exec(`ROLLBACK TO ${savepoint}`);
@@ -491,13 +521,14 @@ function mergeBackup(db: DatabaseSync, value: unknown, observe?: (name:string,be
 }
 
 
-export function importBackup(db:DatabaseSync,value:unknown){return mergeBackup(db,value);}
+export function importBackup(db:DatabaseSync,value:unknown,connectionSecrets?:PreparedTavernConnectionSecret[]){return mergeBackup(db,value,undefined,connectionSecrets);}
 
 /** Both preview and commit call this before touching the real database or private store. */
 export async function preparePrivateBackup(db:DatabaseSync,value:unknown,validatePrivate:(manifest:PluginManifest,payload:unknown,options:{includeAccounts?:boolean;includeCookies?:boolean})=>unknown){
     try{
     const backup=object(value,'backup');const states=new Map<string,Row>();
-    const getManifest=(key:string):PluginManifest=>{const imported=Array.isArray(backup.sourceRegistry)?backup.sourceRegistry.find((row:Row)=>row.source===key):undefined;const current=db.prepare('SELECT manifest_json FROM source_registry WHERE source=?').get(key);const encoded=current?.manifest_json??imported?.manifest_json;if(typeof encoded!=='string')invalid('private.source');const manifest=JSON.parse(encoded);validateManifest(manifest);return manifest;};
+    if(backup.tavernConnectionSecrets!==undefined){if(!Array.isArray(backup.tavernConnectionSecrets))invalid('tavernConnectionSecrets');const rows=backup.tavernConnectionSecrets.map((row,index)=>fieldsRow(object(row,'tavernConnectionSecrets'),tables.tavernConnectionSecrets!,'tavernConnectionSecrets['+index+']'));validateConnectionSecrets(rows);}
+    const getManifest=(key:string):PluginManifest=>{const imported=Array.isArray(backup.sourceRegistry)?backup.sourceRegistry.find((row:Row)=>row.source===key):undefined;const current=db.prepare('SELECT manifest_json FROM source_registry WHERE source=?').get(key);const encoded=imported?.manifest_json??current?.manifest_json;if(typeof encoded!=='string')invalid('private.source');const manifest=JSON.parse(encoded);validateManifest(manifest);return manifest;};
     for(const item of Array.isArray(backup.sourceSettings)?backup.sourceSettings:[]){const row=object(item,'sourceSettings'),key=String(source(row.source,'sourceSettings.source')),manifest=getManifest(key),settings=ordinarySourceSettings(manifest,JSON.parse(String(row.settings_json)));await validatePrivate(manifest,{source:key,settings},{includeAccounts:true});}
     for(const item of Array.isArray(backup.accounts)?backup.accounts:[]){const row=object(item,'accounts');const key=String(source(row.source,'accounts.source'));states.set(key,{...object(JSON.parse(String(row.account_json)),'account'),source:key});}
     for(const item of Array.isArray(backup.cookies)?backup.cookies:[]){const row=object(item,'cookies');const key=String(source(row.source,'cookies.source'));states.set(key,{...states.get(key),source:key,cookies:row.cookies});}
@@ -508,6 +539,7 @@ export async function preparePrivateBackup(db:DatabaseSync,value:unknown,validat
 export interface BackupPartitionPreview {incoming:number;added:number;replaced:number;retained:number;conflicts:number;}
 const emptyPreview=():BackupPartitionPreview=>({incoming:0,added:0,replaced:0,retained:0,conflicts:0});
 function mergeSnapshot(db:DatabaseSync,name:string,row:Row):Row|undefined{
+    if(name==='tavernConnectionSecrets')return db.prepare('SELECT connection_id,secret_cipher,key_endpoint,updated_at,version FROM tavern_connections WHERE connection_id=?').get(String(row.connection_id)) as Row|undefined;
     if(name==='cookies'){const record=db.prepare('SELECT account_json,updated_at FROM source_accounts WHERE source=?').get(String(row.source));if(!record)return undefined;const account=object(JSON.parse(String(record.account_json)),'account');return {source:row.source,cookies:account.cookies??null,updated_at:record.updated_at};}
     const descriptor=tables[name]!;const keys=name==='downloads'?['source','work_id','chapter_id','variant']:descriptor.key;
     return db.prepare(`SELECT ${Object.keys(descriptor.fields).join(',')} FROM ${descriptor.table} WHERE ${keys.map(key=>key+'=?').join(' AND ')}`).get(...keys.map(key=>row[key]) as SQLInputValue[]) as Row|undefined;
@@ -532,18 +564,17 @@ function previewDatabase(db:DatabaseSync):DatabaseSync{
         scratch.exec('COMMIT;PRAGMA foreign_keys=ON');return scratch;
     }catch(error){scratch.close();throw error;}
 }
-export function previewBackupImport(db:DatabaseSync,value:unknown){
+export function previewBackupImport(db:DatabaseSync,value:unknown,connectionSecrets?:PreparedTavernConnectionSecret[]){
     const scratch=previewDatabase(db);const partitions:Record<string,BackupPartitionPreview>={};
-    try{const result=mergeBackup(scratch,value,(name,before,incoming,after,remapped)=>{const summary=partitions[name]??=emptyPreview();summary.incoming++;if(!before)summary.added++;else if(isDeepStrictEqual(before,after))summary.retained++;else summary.replaced++;if(before&&(remapped||hasConflict(name,before,incoming)))summary.conflicts++;});
+    try{const result=mergeBackup(scratch,value,(name,before,incoming,after,remapped)=>{const summary=partitions[name]??=emptyPreview();summary.incoming++;if(!before)summary.added++;else if(isDeepStrictEqual(before,after))summary.retained++;else summary.replaced++;if(before&&(remapped||hasConflict(name,before,incoming)))summary.conflicts++;},connectionSecrets);
         for(const name of Object.keys(result.counts))partitions[name]??=emptyPreview();
         const totals=emptyPreview();for(const summary of Object.values(partitions))for(const key of Object.keys(totals) as Array<keyof BackupPartitionPreview>)totals[key]+=summary[key];
-        return {preview:true as const,canImport:true as const,partitions,totals,skipped:result.skipped,restoredSourcesDisabled:result.restoredSourcesDisabled};
+        return {preview:true as const,canImport:true as const,partitions,totals,restoredSourcesDisabled:result.restoredSourcesDisabled};
     }finally{scratch.close();}
 }
 
 /** Encode a Web backup into a gzip-compressed `.parkbak` compatible with both Android BackupService and Web. */
 export function encodeParkbak(webBackup: Row): Buffer {
-    webBackup = portableBackup(webBackup);
     const categoriesById = new Map<string, string>();
     const rawCats = Array.isArray(webBackup.categories) ? (webBackup.categories as Row[]) : [];
     const androidCategories = rawCats.map((cat, idx) => {
@@ -571,7 +602,6 @@ export function encodeParkbak(webBackup: Row): Buffer {
             const meta = w.metadata_json ? (JSON.parse(String(w.metadata_json)) as Row) : {};
             return {
                 item: {
-                    source: String(w.source),
                     id: String(w.work_id),
                     title: String(w.title),
                     ...(w.cover ? { cover: String(w.cover) } : {}),
@@ -585,11 +615,11 @@ export function encodeParkbak(webBackup: Row): Buffer {
                 id: String(w.work_id),
                 favorite: Boolean(col?.favorite),
                 favoritedAt: toEpochMs(col?.favorited_at),
-                readerMode: null,
+                readerMode: typeof meta.localReaderMode === 'string' && readerModes.includes(meta.localReaderMode) ? readerModes.indexOf(meta.localReaderMode) : null,
                 categories: catNames,
             };
         })
-        .filter((w) => w.favorite || w.categories.length > 0);
+        .filter((w) => w.favorite || w.categories.length > 0 || w.readerMode !== null);
 
     const androidChapters = (Array.isArray(webBackup.chapters) ? (webBackup.chapters as Row[]) : [])
         .filter((c) => c.source !== '_local' && (c.read_state !== 'unread' || c.progress_updated_at !== null))
@@ -600,12 +630,12 @@ export function encodeParkbak(webBackup: Row): Buffer {
             title: String(c.title),
             sort: Math.max(0, Math.round(Number(c.sort ?? 0))),
             read: c.read_state === 'read',
-            lastPage: c.text_offset ?? c.page_progress ?? null,
+            lastPage: c.page_progress !== null && c.page_progress !== undefined ? Math.max(0, Math.round(Number(c.page_progress))) : null,
             pageCount: null,
             progressUpdatedAt: toEpochMs(c.progress_updated_at),
             dateRead: c.read_state === 'read' ? toEpochMs(c.progress_updated_at) : null,
-            position: c.video_position !== null && c.video_position !== undefined ? Math.max(0, Math.round(Number(c.video_position))) : null,
-            duration: c.duration !== null && c.duration !== undefined ? Math.max(0, Math.round(Number(c.duration))) : null,
+            position: c.video_position !== null && c.video_position !== undefined ? Math.max(0, Math.round(Number(c.video_position) * 1000)) : null,
+            duration: c.duration !== null && c.duration !== undefined ? Math.max(0, Math.round(Number(c.duration) * 1000)) : null,
             positionUpdatedAt: c.video_position !== null && c.video_position !== undefined ? toEpochMs(c.progress_updated_at) : null,
         }));
 
@@ -620,7 +650,6 @@ export function encodeParkbak(webBackup: Row): Buffer {
             const w = worksMap.get(`${h.source}\0${h.work_id}`)!;
             return {
                 item: {
-                    source: String(w.source),
                     id: String(w.work_id),
                     title: String(w.title),
                     ...(w.cover ? { cover: String(w.cover) } : {}),
@@ -634,7 +663,7 @@ export function encodeParkbak(webBackup: Row): Buffer {
                 chapterTitle: h.chapter_title ?? null,
                 page: h.page !== null && h.page !== undefined ? Math.max(0, Math.round(Number(h.page))) : null,
                 pageCount: h.page_count !== null && h.page_count !== undefined ? Math.max(0, Math.round(Number(h.page_count))) : null,
-                position: h.position !== null && h.position !== undefined ? Math.max(0, Math.round(Number(h.position))) : null,
+                position: h.position !== null && h.position !== undefined ? Math.max(0, Math.round(Number(h.position) * 1000)) : null,
             };
         });
 
@@ -649,12 +678,9 @@ export function encodeParkbak(webBackup: Row): Buffer {
             chapters: androidChapters,
             history: androidHistory,
         },
-        ...nativeSections(webBackup),
         webBackup,
     };
-    const bytes = Buffer.from(JSON.stringify(parkbak), 'utf8');
-    if (bytes.length > 128 * 1024 * 1024) throw Object.assign(new Error('Backup exceeds 128MiB; export fewer partitions'), {statusCode:413});
-    return gzipSync(bytes);
+    return gzipSync(Buffer.from(JSON.stringify(parkbak), 'utf8'));
 }
 
 /** Decode either a gzip `.parkbak` (Android or Web) or a JSON Web backup into a normalized Web backup object. */
@@ -683,10 +709,10 @@ export function normalizeIncomingBackup(input: unknown, db?: DatabaseSync): Row 
 
     // Native Web backup or Web-originated .parkbak containing webBackup
     if (raw.manifest && typeof raw.manifest === 'object' && (raw.manifest as Row).format === 'hentai-park-web-backup') {
-        return portableBackup(raw);
+        return raw;
     }
     if (raw.format === 'parkbak' && raw.webBackup && typeof raw.webBackup === 'object') {
-        return portableBackup(object(raw.webBackup, 'webBackup'));
+        return object(raw.webBackup, 'webBackup');
     }
 
     // Android-originated .parkbak conversion -> Web backup schema!
@@ -746,11 +772,6 @@ export function normalizeIncomingBackup(input: unknown, db?: DatabaseSync): Row 
     const ensureAndroidWork = (src: string, wid: string, itemRaw: unknown) => {
         const key = `${src}\0${wid}`;
         if (worksMap.has(key)) return;
-        const present = db?.prepare('SELECT * FROM works WHERE source=? AND work_id=?').get(src,wid);
-        if (present) {
-            worksMap.set(key,Object.fromEntries(Object.keys(tables.works!.fields).map(field=>[field,present[field]])));
-            return;
-        }
         const item = itemRaw && typeof itemRaw === 'object' ? (itemRaw as Row) : {};
         let cover: string | null = null;
         if (typeof item.cover === 'string') {
@@ -790,18 +811,19 @@ export function normalizeIncomingBackup(input: unknown, db?: DatabaseSync): Row 
     for (const w of Array.isArray(lib.works) ? (lib.works as Row[]) : []) {
         if (!w || typeof w.source !== 'string' || !isSourceKey(w.source) || typeof w.id !== 'string' || !w.id) continue;
         ensureAndroidWork(w.source, w.id, w.item);
+        if (w.readerMode === null || typeof w.readerMode === 'number' && Number.isInteger(w.readerMode) && readerModes[w.readerMode]) {
+            worksMap.get(`${w.source}\0${w.id}`)!.reader_mode = w.readerMode === null ? null : readerModes[w.readerMode];
+        }
         const catNames = Array.isArray(w.categories) ? w.categories.filter((n): n is string => typeof n === 'string') : [];
         const catIds = catNames.map((n) => catIdByName.get(n.trim())).filter((v): v is string => Boolean(v));
         const favAt = w.favorite === true ? fromEpoch(w.favoritedAt, createdAtIso) : null;
-        const prior = db?.prepare('SELECT * FROM work_collections WHERE source=? AND work_id=?').get(w.source,w.id);
-        const mergedIds = [...new Set([...JSON.parse(String(prior?.category_ids_json ?? '[]')),...catIds])];
         libraryRows.push({
             source: w.source,
             work_id: w.id,
-            favorite: prior?.favorite || w.favorite === true ? 1 : 0,
-            favorited_at: prior?.favorited_at ?? favAt,
-            category_ids_json: JSON.stringify(mergedIds),
-            updated_at: [String(prior?.updated_at ?? ''),favAt ?? createdAtIso].sort().at(-1),
+            favorite: w.favorite === true ? 1 : 0,
+            favorited_at: favAt,
+            category_ids_json: JSON.stringify(catIds),
+            updated_at: favAt ?? createdAtIso,
             version: 1,
             resource_key: workCollectionResourceKey({ source: w.source, id: w.id }),
         });
@@ -822,7 +844,7 @@ export function normalizeIncomingBackup(input: unknown, db?: DatabaseSync): Row 
                     sort: 0,
                     read_state: 'reading',
                     page_progress: typeof h.page === 'number' ? Math.max(0, Math.round(h.page)) : null,
-                    video_position: typeof h.position === 'number' ? Math.max(0, h.position) : null,
+                    video_position: typeof h.position === 'number' ? Math.max(0, h.position / 1000) : null,
                     duration: null,
                     text_offset: null,
                     node_type: null,
@@ -840,7 +862,7 @@ export function normalizeIncomingBackup(input: unknown, db?: DatabaseSync): Row 
             chapter_title: typeof h.chapterTitle === 'string' ? h.chapterTitle : null,
             page: typeof h.page === 'number' ? Math.max(0, Math.round(h.page)) : null,
             page_count: typeof h.pageCount === 'number' && h.pageCount > 0 ? Math.round(h.pageCount) : null,
-            position: typeof h.position === 'number' ? Math.max(0, h.position) : null,
+            position: typeof h.position === 'number' ? Math.max(0, h.position / 1000) : null,
             updated_at: fromEpoch(h.time, createdAtIso),
             scope_key: scopeKey,
         });
@@ -867,10 +889,10 @@ export function normalizeIncomingBackup(input: unknown, db?: DatabaseSync): Row 
             chapter_id: c.chapterId,
             title: typeof c.title === 'string' && c.title ? c.title.slice(0, 2048) : c.chapterId,
             sort: typeof c.sort === 'number' && Number.isFinite(c.sort) ? Math.max(0, c.sort) : 0,
-            read_state: c.read === true ? 'read' : c.lastPage != null || c.position != null ? 'reading' : 'unread',
+            read_state: c.read === true ? 'read' : c.lastPage !== null || c.position !== null ? 'reading' : 'unread',
             page_progress: typeof c.lastPage === 'number' ? Math.max(0, Math.round(c.lastPage)) : null,
-            video_position: typeof c.position === 'number' ? Math.max(0, c.position) : null,
-            duration: typeof c.duration === 'number' ? Math.max(0, c.duration) : null,
+            video_position: typeof c.position === 'number' ? Math.max(0, c.position / 1000) : null,
+            duration: typeof c.duration === 'number' ? Math.max(0, c.duration / 1000) : null,
             text_offset: null,
             node_type: null,
             node_metadata_json: '{}',
@@ -879,28 +901,36 @@ export function normalizeIncomingBackup(input: unknown, db?: DatabaseSync): Row 
         });
     }
 
-    const skipped = new Set<string>();
-    if (Array.isArray(lib.works) && lib.works.some(w => w.readerMode != null)) skipped.add('works.readerMode');
-    if (Array.isArray(lib.chapters) && lib.chapters.some(c => Number(c.pageCount) > 0)) skipped.add('chapters.pageCount');
-    if (Array.isArray(lib.chapters) && lib.chapters.some(c =>
-        new Set([c.progressUpdatedAt,c.positionUpdatedAt,c.dateRead].filter(t => t != null)).size > 1))
-        skipped.add('chapters.timestamps');
-    const extra = webSections(raw, db, createdAtIso, skipped);
-    if (raw.readingNotes) {
-        if (!Array.isArray(raw.readingNotes)) invalid('readingNotes');
-        extra.novelNotes = raw.readingNotes.map(value => {
-            const n = object(value,'readingNote'), uid = String(n.uid), split = uid.indexOf(':');
-            if (split <= 0 || !isSourceKey(uid.slice(0,split))) invalid('readingNote.uid');
-            const src = uid.slice(0,split), work = uid.slice(split+1), chapter = String(n.chapterId);
-            ensureAndroidWork(src,work,{mediaKind:'novel'});
-            const key = [src,work,chapter].join('\0');
-            if (!chaptersMap.has(key)) chaptersMap.set(key,{source:src,work_id:work,chapter_id:chapter,title:chapter,sort:0,read_state:'unread',page_progress:null,video_position:null,duration:null,text_offset:null,node_type:null,node_metadata_json:'{}',progress_updated_at:null,version:1});
-            return {id:n.id,source:src,work_id:work,chapter_id:chapter,offset:n.offset,end_offset:Number(n.offset)+String(n.quote).length,quote:n.quote,note:n.note,bookmark:n.quote===''?1:0,updated_at:new Date(Number(n.time)).toISOString(),version:1};
-        });
+    const settingsRows: Row[] = [];
+    if (raw.settings && typeof raw.settings === 'object' && !Array.isArray(raw.settings)) {
+        for (const [k, v] of Object.entries(raw.settings as Row)) {
+            if (k.startsWith('__') || sensitive.test(k)) continue;
+            try {
+                validatePreferences({ [k]: v });
+                settingsRows.push({
+                    key: k,
+                    value_json: JSON.stringify(clean(v, `settings.${k}`, true)),
+                    updated_at: createdAtIso,
+                });
+            } catch {
+                // Skip Android-only setting keys that are not part of Web preferences
+            }
+        }
     }
-    for (const c of chaptersMap.values()) {
-        if (worksMap.get([c.source,c.work_id].join('\0'))?.media_kind==='novel') c.text_offset=c.page_progress;
-    }
-    const sections = {categories,works:[...worksMap.values()],chapters:[...chaptersMap.values()],library:libraryRows,history:[...historyMap.values()],...extra};
-    return {manifest:{format:'hentai-park-web-backup',version:1,createdAt:createdAtIso,includes:Object.keys(sections),skipped:[...skipped]},...sections};
+
+    const includesList = ['categories', 'works', 'chapters', 'library', 'history', ...(settingsRows.length ? ['settings'] : [])];
+    return {
+        manifest: {
+            format: 'hentai-park-web-backup',
+            version: 1,
+            createdAt: createdAtIso,
+            includes: includesList,
+        },
+        categories,
+        works: [...worksMap.values()],
+        chapters: [...chaptersMap.values()],
+        library: libraryRows,
+        history: [...historyMap.values()],
+        ...(settingsRows.length ? { settings: settingsRows } : {}),
+    };
 }

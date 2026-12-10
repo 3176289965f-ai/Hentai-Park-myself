@@ -6,6 +6,9 @@ import { t } from './i18n.js';
 export type CoverScope = 'cards' | 'transient';
 
 let cacheVersion = 0;
+const refreshKey = 'hp:cover-refresh';
+let coverRevision = '';
+try { coverRevision = localStorage.getItem(refreshKey) ?? ''; } catch { /* 无持久存储时仅刷新当前页面。 */ }
 const versionListeners = new Set<() => void>();
 
 export function configureCoverCache(_mb: number) {
@@ -18,15 +21,22 @@ export function clearCoverImages(_source?: string) {
 }
 
 export async function clearBrowserCoverCache() {
-  clearCoverImages();
   if (typeof caches !== 'undefined') {
-    await caches.delete('hentai-park-cover-cache-cards-v1').catch(() => undefined);
-    await caches.delete('hentai-park-cover-cache-v2').catch(() => undefined);
+    await Promise.all([caches.delete('hentai-park-cover-cache-cards-v1'), caches.delete('hentai-park-cover-cache-v2')]);
   }
+  coverRevision = crypto.randomUUID();
+  try { localStorage.setItem(refreshKey, coverRevision); } catch { /* 当前页面仍可重新请求封面。 */ }
+  clearCoverImages();
 }
 
 if (typeof window !== 'undefined') {
   window.addEventListener('hp:browse-invalidated', () => clearCoverImages());
+  window.addEventListener('storage', event => {
+    if (event.key === refreshKey) {
+      coverRevision = event.newValue ?? '';
+      clearCoverImages();
+    }
+  });
 }
 
 /**
@@ -42,6 +52,7 @@ export function CoverImage({
   scope: _scope = 'transient',
   eager = false,
   allowUnblur = false,
+  openOnError = false,
 }: {
   authorization: MediaTokenRequest;
   alt: string;
@@ -50,6 +61,7 @@ export function CoverImage({
   scope?: CoverScope;
   eager?: boolean;
   allowUnblur?: boolean;
+  openOnError?: boolean;
 }) {
   const shared = useSharedState();
   const direct = directImageUrl(authorization);
@@ -85,11 +97,14 @@ export function CoverImage({
     return () => abort.abort();
   }, [direct, authorization.authorizationId, authorization.resourceKey, attempt]);
 
-  const resolvedSrc = direct
-    ? direct + (attempt > 0 ? `?retry=${attempt}` : '')
-    : fallbackToken
-      ? mediaUrl(fallbackToken)
-      : undefined;
+  const base = direct ?? (fallbackToken ? mediaUrl(fallbackToken) : undefined);
+  let resolvedSrc = base;
+  if (base && (coverRevision || attempt)) {
+    const url = new URL(base, window.location.href);
+    if (coverRevision) url.searchParams.set('coverRefresh', coverRevision);
+    if (attempt) url.searchParams.set('retry', String(attempt));
+    resolvedSrc = url.href;
+  }
 
   return (
     <div
@@ -111,6 +126,7 @@ export function CoverImage({
           >
             {retryLabel}
           </button>
+          {openOnError && resolvedSrc ? <a href={resolvedSrc} target="_blank" rel="noreferrer">{t('查看图片')}</a> : null}
         </div>
       ) : resolvedSrc ? (
         <>

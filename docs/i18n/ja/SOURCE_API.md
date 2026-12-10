@@ -161,6 +161,8 @@ return { browser: {
 
 ### オプション定義
 
+`siteUserAgent`、`siteRequestHeaders`、`siteCookieImport` はクライアントの予約キーです。プラグインがこれらのサイト設定を宣言する必要はなく、`this.config` から読み取ることもできません。
+
 `feeds[].options`、`searchFilters`、`settings` は同じ形式です。
 
 ```js
@@ -351,6 +353,8 @@ async resolveGameResource(workId, resourceId, channelId) {}
 ### 一覧：`feed` / `search`
 
 標準の表紙がない投稿には元サイトの `coverImages` を使えます。`authorSearch` には検索条件または確認済みの作者 URL を渡します。
+
+投稿者の動画一覧を全ページ取得できる場合、`type: "search"` の結果に `authorPlaylist: true` を追加できます。`videos` に対応し、`searchLink` で同じ投稿者の全ページをサイト順に返します。Android は結果をローカルに保存できます。
 
 ```js
 {

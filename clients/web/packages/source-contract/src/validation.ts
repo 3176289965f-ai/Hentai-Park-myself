@@ -625,6 +625,8 @@ export function toPluginError(error: unknown): PluginError {
   return {
     code,
     message: 'Plugin operation failed',
+    ...(code === 'CONFIRM_REQUIRED' && typeof row.confirmationUrl === 'string' && row.confirmationUrl.length <= 8192
+      ? { confirmationUrl: row.confirmationUrl } : {}),
     retryable,
     ...(safe.status !== undefined ? { status: safe.status } : {}),
     ...(details ? { details, diagnostics: details } : {}),

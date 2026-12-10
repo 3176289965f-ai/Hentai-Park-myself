@@ -23,29 +23,19 @@ for (const [language, values] of Object.entries(messages)) {
   }
 }
 
-async function* dartFiles(folder) {
+async function* nativeFiles(folder) {
   for (const entry of await readdir(folder, { withFileTypes: true })) {
     const path = join(folder, entry.name);
-    if (entry.isDirectory()) yield* dartFiles(path);
-    else if (entry.name.endsWith('.dart') && !entry.name.endsWith('.g.dart')) yield path;
+    if (entry.isDirectory()) yield* nativeFiles(path);
+    else if (/\.(kt|swift)$/.test(entry.name)) yield path;
   }
 }
-// 检查可静态确定的 tr 字面量；动态键由八语言同键约束覆盖。
-const literals = /\btr\(\s*(r?)(['"])((?:\\[\s\S]|(?!\2)[^\\\r\n])*)\2/g;
-const escapes = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', '$': '$', '\\': '\\', "'": "'", '"': '"' };
-for await (const path of dartFiles(join(root, 'lib'))) {
-  const source = await readFile(path, 'utf8');
-  for (const match of source.matchAll(literals)) {
-    if (!match[1] && /(^|[^\\])\$/.test(match[3])) continue;
-    if (/^\s*['"]/.test(source.slice(match.index + match[0].length))) continue;
-    const key = match[1] ? match[3] : match[3].replace(/\\(u\{[\da-fA-F]+\}|u[\da-fA-F]{4}|x[\da-fA-F]{2}|[\s\S])/g, (_, code) => {
-      if (code.startsWith('u{')) return String.fromCodePoint(parseInt(code.slice(2, -1), 16));
-      if (code.startsWith('u') || code.startsWith('x')) return String.fromCodePoint(parseInt(code.slice(1), 16));
-      return escapes[code] ?? code;
-    });
-    if (!Object.hasOwn(base, key)) {
-      const line = source.slice(0, match.index).split('\n').length;
-      failures.push(`${path}:${line}: 缺少文案 ${JSON.stringify(key)}`);
+for (const folder of ['clients/android/app/src/main/kotlin', 'clients/apple/App']) {
+  for await (const path of nativeFiles(join(root, folder))) {
+    const source = await readFile(path, 'utf8');
+    for (const match of source.matchAll(/\btr\(\s*"([^"\\$]+)"\s*[,)]/g)) {
+      const key = match[1];
+      if (!Object.hasOwn(base, key)) failures.push(`${path}：缺少文案 ${JSON.stringify(key)}`);
     }
   }
 }
@@ -80,6 +70,7 @@ async function* webTsFiles(folder) {
   }
 }
 
+const escapes = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', '$': '$', '\\': '\\', "'": "'", '"': '"' };
 const webLiterals = /\bt\(\s*(['"])((?:\\[\s\S]|(?!\1)[^\\\r\n])*)\1/g;
 for await (const path of webTsFiles(join(root, 'clients/web/apps/web/src'))) {
   const source = await readFile(path, 'utf8');

@@ -1,11 +1,15 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { confirmAction } from '@hentai-park/design-system';
-import { api, request, type DownloadTask, type HistoryEntry, type ImageTransform } from './api.js';
+import { api, ApiError, historyScopeKey, request, type DownloadTask, type HistoryEntry, type ImageTransform } from './api.js';
+import {sharedStateStore, useMediaLifecycle, type ProgressState} from './native.js';
+import { CategoryCatalog } from './app/app-context.js';
 import { FilePicker } from './file-picker.js';
+import { FileActionsDialog } from './file-actions-dialog.js';
 import { t } from './i18n.js';
 import { ImageReaderLayout } from './image-reader-layout.js';
 import { cropComicMargins, restoreImage } from './image-transform.js';
 import { MediaSurface } from './media-surface.js';
+import { openSubscription } from './subscription-navigation.js';
 
 type Row = Record<string, unknown>;
 type LocalPage = { index: number; url: string; transform?: ImageTransform };
@@ -14,6 +18,10 @@ type OfflineContent = {
   workId: string;
   chapterId: string;
   mediaKind: string;
+  pageProgress?: number;
+  videoPosition?: number;
+  version?: number;
+  totalCount?: number;
   incomplete?: boolean;
   previewOnly?: boolean;
   blocks?: Array<{ type: 'text' | 'image' | 'video'; text?: string; url?: string }>;
@@ -123,15 +131,24 @@ function LocalImage({ page, cropMargins = false }: { page: LocalPage; cropMargin
   );
 }
 
-function OfflineMedia({ url, audio }: { url: string; audio: boolean }) {
-  const element = useRef<HTMLMediaElement | null>(null);
+type OfflineProgress = {page?:number;pageCount?:number;position?:number;duration?:number};
+type MediaSave = {position?:number; onProgress?: (state:ProgressState) => void};
+function OfflineMedia({ url, audio, position, onProgress }: { url: string; audio: boolean } & MediaSave) {
+  const [media,setMedia] = useState<HTMLMediaElement | null>(null);
   const [error, setError] = useState('');
+  useMediaLifecycle(media,url,onProgress);
+  const resume = useRef(position);
   useEffect(() => {
     let live = true;
     let dispose: (() => void) | undefined;
     const controller = new AbortController();
-    const media = element.current;
+    const restore = () => {
+      if (media && resume.current && media.currentTime === 0 && Number.isFinite(media.duration)) {
+        media.currentTime = Math.min(resume.current,media.duration);
+      }
+    };
     if (media) {
+      media.addEventListener('loadedmetadata',restore,{once:true});
       if (/\.m3u8(?:$|\?)/i.test(url)) {
         void import('./hls.js')
           .then(({ attachHls }) => {
@@ -159,30 +176,27 @@ function OfflineMedia({ url, audio }: { url: string; audio: boolean }) {
       controller.abort();
       dispose?.();
       if (media) {
+        media.removeEventListener('loadedmetadata',restore);
         media.pause();
         media.removeAttribute('src');
         media.load();
       }
     };
-  }, [url]);
+  }, [url,media]);
 
   return (
     <>
       <MediaSurface key={url} audio={audio}>
         {audio ? (
           <audio
-            ref={(node) => {
-              element.current = node;
-            }}
+            ref={setMedia}
             controls
             preload="metadata"
             aria-label={t('离线音声')}
           />
         ) : (
           <video
-            ref={(node) => {
-              element.current = node;
-            }}
+            ref={setMedia}
             controls
             playsInline
             preload="metadata"
@@ -196,7 +210,7 @@ function OfflineMedia({ url, audio }: { url: string; audio: boolean }) {
   );
 }
 
-function OfflinePlayback({ content }: { content: OfflineContent }) {
+function OfflinePlayback({ content,position,onProgress }: { content: OfflineContent } & MediaSave) {
   const [volume, setVolume] = useState(0);
   const volumes = content.volumes ?? [];
   const url = volumes[volume]?.url ?? content.mediaUrl;
@@ -214,7 +228,8 @@ function OfflinePlayback({ content }: { content: OfflineContent }) {
           </select>
         </label>
       ) : null}
-      {url ? <OfflineMedia url={url} audio={content.mediaKind === 'voice'} /> : null}
+      {url ? <OfflineMedia key={url} url={url} audio={content.mediaKind === 'voice'}
+        position={volumes.length > 1 ? undefined : position} onProgress={volumes.length > 1 ? undefined : onProgress} /> : null}
     </>
   );
 }
@@ -252,11 +267,49 @@ export function OfflinePage({ taskId }: { taskId: string }) {
       ) : !state.data ? (
         <p role="status">{t('正在读取本地文件…')}</p>
       ) : (
-        <>
-          {state.data.previewOnly ? <p role="status">{t('仅原站公开预览')}</p> : null}
-          {state.data.blocks ? (
+        <OfflineReader key={taskId} content={state.data} />
+      )}
+    </section>
+  );
+}
+
+function OfflineReader({content}: {content: OfflineContent}) {
+  const initial = useRef(content).current;
+  const version = useRef(initial.version);
+  const queue = useRef(Promise.resolve());
+  const lastPage = useRef(initial.pageProgress);
+  const lastPosition = useRef(initial.videoPosition);
+  const [error,setError] = useState('');
+  const save = useCallback((progress:OfflineProgress) => {
+    if (!version.current || sharedStateStore.getSnapshot().incognito) return;
+    queue.current = queue.current.then(async () => {
+      if (sharedStateStore.getSnapshot().incognito || (progress.page !== undefined && progress.page === lastPage.current)
+        || (progress.position !== undefined && progress.position === lastPosition.current)) return;
+      try {
+        const saved = await api.saveHistory(initial.source,initial.workId,initial.chapterId,{...progress,version:version.current});
+        if (saved.saved) {
+          version.current = saved.version;
+          if (progress.page !== undefined) lastPage.current = progress.page;
+          if (progress.position !== undefined) lastPosition.current = progress.position;
+        }
+        setError('');
+      } catch(reason) {
+        const remoteVersion = reason instanceof ApiError && reason.status === 409 ? (reason.details as {version?:number} | undefined)?.version : undefined;
+        if (typeof remoteVersion === 'number') {
+          version.current = remoteVersion;
+        }
+        setError(t('进度保存失败：') + message(reason));
+      }
+    });
+  },[initial]);
+  const mediaProgress = useCallback(({position,duration}:ProgressState) => save({position,duration}),[save]);
+  const firstPage = Math.max(0,content.pages.findIndex(page => page.index === initial.pageProgress));
+  return <>
+          <Notice error={error} />
+          {content.previewOnly ? <p role="status">{t('仅原站公开预览')}</p> : null}
+          {content.blocks ? (
             <article className="article-reader">
-              {state.data.blocks.map((block, index) =>
+              {content.blocks.map((block, index) =>
                 block.type === 'text' ? (
                   <p key={index} style={{ whiteSpace: 'pre-wrap' }}>
                     {block.text}
@@ -271,26 +324,33 @@ export function OfflinePage({ taskId }: { taskId: string }) {
               )}
             </article>
           ) : null}
-          {state.data.mediaUrl ? <OfflinePlayback content={state.data} /> : null}
-          {state.data.paragraphs ? (
+          {content.mediaUrl ? <OfflinePlayback content={content} position={initial.videoPosition} onProgress={mediaProgress} /> : null}
+          {content.paragraphs ? (
             <article className="chapter-text" style={{ maxWidth: '70ch', marginInline: 'auto' }}>
-              {state.data.paragraphs.map((paragraph, index) => (
+              {content.paragraphs.map((paragraph, index) => (
                 <p key={index}>{paragraph}</p>
               ))}
             </article>
           ) : null}
-          {state.data.pages.length ? (
+          {content.pages.length ? (
             <div className="reader-canvas offline-image-reader">
               <ImageReaderLayout
-                count={state.data.pages.length}
+                key={JSON.stringify([content.source,content.workId])} source={content.source} workId={content.workId}
+                count={content.pages.length} initialPage={firstPage}
+                pageTransform={index => content.pages[index]?.transform}
+                pageNumber={index => content.pages[index]!.index}
+                onPageChange={index => {
+                  const page = content.pages[index]!.index;
+                  save({page, pageCount:Math.max(page+1,content.totalCount ?? content.pages.length)});
+                }}
                 renderPage={(index, _active, cropMargins) => (
-                  <LocalImage page={state.data!.pages[index]!} cropMargins={cropMargins} />
+                  <LocalImage page={content.pages[index]!} cropMargins={cropMargins} />
                 )}
               />
             </div>
           ) : null}
-          {state.data.files
-            .filter((file) => !state.data!.blocks && ['script', 'subtitle', 'attachment'].includes(file.kind))
+          {content.files
+            .filter((file) => !content.blocks && ['script', 'subtitle', 'attachment'].includes(file.kind))
             .map((file) => (
               <p key={file.id}>
                 <a href={file.url} download>
@@ -298,15 +358,11 @@ export function OfflinePage({ taskId }: { taskId: string }) {
                 </a>
               </p>
             ))}
-        </>
-      )}
-    </section>
-  );
+  </>;
 }
 
-type Category = { id: string; name: string; version: number; sort: number };
 export function LibraryManagement() {
-  const state = useResource<{ items: Category[] }>('/categories');
+  const categories = useContext(CategoryCatalog);
   const history = useResource<{ items: HistoryEntry[] }>('/history?limit=200');
   const [name, setName] = useState('');
   const [error, setError] = useState('');
@@ -321,7 +377,7 @@ export function LibraryManagement() {
     setNotice('');
     try {
       await action();
-      state.reload();
+
       history.reload();
       setNotice(t('已保存。'));
     } catch (reason) {
@@ -352,9 +408,9 @@ export function LibraryManagement() {
           {t('创建分类')}
         </button>
       </form>
-      <Notice error={error || state.error || history.error} notice={notice} />
+      <Notice error={error || (categories.error ? message(categories.error) : '') || history.error} notice={notice} />
       <ul className="chapter-list">
-        {state.data?.items.map((category, index) => (
+        {categories.items.map((category, index) => (
           <li key={category.id} style={{ padding: 16 }}>
             <form
               className="form-row"
@@ -398,7 +454,8 @@ export function LibraryManagement() {
                 onClick={() =>
                   void run(() =>
                     write('/categories/' + encodeURIComponent(category.id), 'PATCH', {
-                      sort: (state.data!.items[index - 1]?.sort ?? 0) - 0.5,
+                      moveBefore: categories.items[index - 1].id,
+                      previousVersion: categories.items[index - 1].version,
                       version: category.version,
                     }),
                   )
@@ -425,13 +482,13 @@ export function LibraryManagement() {
           </li>
         ))}
       </ul>
-      {state.data && !state.data.items.length ? <p>{t('还没有分类，创建后可在作品中归类。')}</p> : null}
+      {!categories.loading && !categories.error && !categories.items.length ? <p>{t('还没有分类，创建后可在作品中归类。')}</p> : null}
 
       <h2>{t('历史管理')}</h2>
       <p>{t('删除访问记录不会删除收藏或下载文件。')}</p>
       <ul className="chapter-list">
         {history.data?.items.map((item) => {
-          const id = JSON.stringify([item.source, item.workId, item.chapterId ?? null]);
+          const id = historyScopeKey(item);
           return (
             <li key={id} style={{ padding: 12 }}>
               <label>
@@ -461,7 +518,8 @@ export function LibraryManagement() {
             });
             if (ok) {
               void run(async () => {
-                await write('/history', 'DELETE', { scopeKeys: selected });
+                await api.deleteHistoryEntries(selected);
+                changed();
                 setSelected([]);
               });
             }
@@ -502,21 +560,68 @@ type UpdateEvent = {
   targets: string[];
 };
 
-export function SubscriptionUpdates({ navigate }: { navigate: (url: string) => void }) {
-  const state = useResource<{ items: UpdateEvent[] }>('/subscription-events');
-  const [error, setError] = useState('');
-  const [unreadOnly, setUnreadOnly] = useState(false);
+function updateDestination(item: UpdateEvent) {
+  const id = item.contentId ?? item.content_id ?? '';
+  if (item.kind === 'chapter' && item.workId && item.chapterId) {
+    return '/work/' + [item.source, item.workId].map(encodeURIComponent).join('/') + '?chapter=' + encodeURIComponent(item.chapterId);
+  }
+  if (item.kind === 'post') return '/post/' + [item.source, id].map(encodeURIComponent).join('/');
+  return '/work/' + [item.source, item.workId ?? id].map(encodeURIComponent).join('/');
+}
 
-  const read = async (ids: string[]) => {
+export function SubscriptionEventDestination({ id, navigate }: { id: string; navigate: (url: string, replace?: boolean) => void }) {
+  const state = useResource<{ items: UpdateEvent[] }>('/subscription-events?' + new URLSearchParams({ eventId: id, limit: '1' }));
+  const item = state.data?.items.find(row => row.event_id === id);
+  useEffect(() => {
+    if (item) openSubscription(updateDestination(item), item.unread ? id : undefined, navigate, true);
+  }, [id, item, navigate]);
+  if (state.error || (state.data && !item)) return <section>
+    <Notice error={state.error || t('内容不存在或已被删除')} />
+    {state.error && <button type="button" onClick={state.reload}>{t('重试')}</button>}
+    <a href="/subscriptions?view=updates">{t('订阅更新')}</a>
+  </section>;
+  return <p role="status">{t('正在读取更新…')}</p>;
+}
+
+export function SubscriptionUpdates({ navigate }: { navigate: (url: string) => void }) {
+  const route = new URLSearchParams(location.search);
+  const cursor = route.get('cursor');
+  const unreadOnly = route.get('unread') === '1';
+  const query = new URLSearchParams({ limit: '100' });
+  if (cursor) query.set('cursor', cursor);
+  if (unreadOnly) query.set('unread', '1');
+  const state = useResource<{ items: UpdateEvent[]; nextCursor: string | null }>('/subscription-events?' + query);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const page = (next: string | null = null, unread = unreadOnly) => {
+    const params = new URLSearchParams({ view: 'updates' });
+    if (next) params.set('cursor', next);
+    if (unread) params.set('unread', '1');
+    navigate('/subscriptions?' + params);
+  };
+
+  const run = async (action: () => Promise<unknown>) => {
+    if (busy) return;
+    setBusy(true);
+    setError('');
     try {
-      await api.readEvents(ids);
+      await action();
       state.reload();
     } catch (reason) {
       setError(message(reason));
+    } finally {
+      setBusy(false);
     }
   };
-
-  const visible = (state.data?.items ?? []).filter((item) => !unreadOnly || item.unread > 0);
+  const remove = async (item?: UpdateEvent) => {
+    const confirmed = await confirmAction({
+      title: t(item ? '删除订阅更新' : '清空订阅更新'),
+      description: item?.title || t('仅删除更新记录，保留订阅和已检查状态，不会重复推送已发现的内容。'),
+      confirmLabel: t(item ? '删除' : '清空'), danger: true,
+    });
+    if (confirmed) await run(() => write('/subscription-events', 'DELETE', item ? { eventId: item.event_id } : { all: true }));
+  };
+  const visible = state.data?.items ?? [];
 
   return (
     <section className="section-block" aria-label={t('更新内容')}>
@@ -526,37 +631,35 @@ export function SubscriptionUpdates({ navigate }: { navigate: (url: string) => v
           type="button"
           className={`chip ${unreadOnly ? 'active' : ''}`}
           aria-pressed={unreadOnly}
-          onClick={() => setUnreadOnly((v) => !v)}
+          onClick={() => page(null, !unreadOnly)}
         >
           {t('仅看未读')}
         </button>
       </div>
+      {visible.length ? <div className="action-row">
+        <button className="chip" disabled={busy} onClick={() => void run(() => write('/subscription-events/read-all', 'POST'))}>{t('全部标为已读')}</button>
+        <button className="chip danger-action" disabled={busy} onClick={() => void remove()}>{t('清空订阅更新')}</button>
+      </div> : null}
       <Notice error={error || state.error} />
       {!state.data && !state.error ? <p role="status">{t('正在读取更新…')}</p> : null}
       {state.data && !visible.length ? <p>{t('建立基线后，新发现的内容会显示在这里。')}</p> : null}
       <ul className="chapter-list">
         {visible.map((item) => {
-          const id = item.contentId ?? item.content_id ?? '';
-          const href =
-            item.kind === 'chapter' && item.workId && item.chapterId
-              ? '/work/' + [item.source, item.workId].map(encodeURIComponent).join('/') + '?chapter=' + encodeURIComponent(item.chapterId)
-              : item.kind === 'post'
-                ? '/post/' + [item.source, id].map(encodeURIComponent).join('/')
-                : '/work/' + [item.source, item.workId ?? id].map(encodeURIComponent).join('/');
+          const href = updateDestination(item);
+          const label = item.title ?? item.contentId ?? item.content_id ?? '';
           return (
             <li key={item.event_id}>
               <a
-                href={href}
+                href={item.unread ? '/subscriptions?' + new URLSearchParams({ view: 'updates', open: item.event_id }) : href}
                 onClick={(event) => {
                   if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
                   event.preventDefault();
-                  if (item.unread) setTimeout(() => void read([item.event_id]), 600);
-                  navigate(href);
+                  openSubscription(href, item.unread ? item.event_id : undefined, navigate);
                 }}
               >
                 <span>
                   {item.unread ? <strong>{t('未读 · ')}</strong> : ''}
-                  {item.title ?? id}
+                  {label}
                   <small className="chapter-state">
                     {' '}
                     · {item.source}
@@ -567,20 +670,40 @@ export function SubscriptionUpdates({ navigate }: { navigate: (url: string) => v
                 </span>
               </a>
               {item.unread ? (
-                <button className="chip" onClick={() => void read([item.event_id])}>
+                <button className="chip" disabled={busy} onClick={() => void run(() => api.readEvents([item.event_id]))}>
                   {t('标为已读')}
                 </button>
               ) : null}
+              <button className="chip" disabled={busy} aria-label={t('删除订阅更新') + ' ' + label} onClick={() => void remove(item)}>{t('删除')}</button>
             </li>
           );
         })}
       </ul>
+      <div className="action-row">
+        {cursor ? <button className="chip" onClick={() => {
+          const previous = history.state?.hpFrom;
+          if (typeof previous === 'string' && previous.startsWith('/subscriptions?view=updates')) history.back();
+          else page();
+        }}>{t('上一页')}</button> : null}
+        {state.data?.nextCursor ? <button className="chip" onClick={() => page(state.data!.nextCursor)}>{t('下一页')}</button> : null}
+      </div>
     </section>
   );
 }
 
 /** Zero-Base64 Server-Side Lossless Streaming Export (CBZ with ComicInfo.xml, lossless PDF, or raw media). */
 export function DownloadExtras({ task }: { task: DownloadTask }) {
+  const [sharing, setSharing] = useState(false);
+  const rawUrl = api.downloadExportUrl(task.taskId, 'raw');
+  const loadVideo = useCallback(async (signal: AbortSignal) => {
+    const response = await fetch(rawUrl, { credentials: 'include', signal });
+    if (!response.ok) throw new Error();
+    const blob = await response.blob();
+    const archive = blob.type === 'application/zip';
+    const encoded = response.headers.get('content-disposition')?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+    const name = encoded ? decodeURIComponent(encoded) : task.chapterTitle + (archive ? '.zip' : '.mp4');
+    return new File([blob], name, { type: archive ? 'application/zip' : 'video/mp4' });
+  }, [rawUrl, task.chapterTitle]);
   if (task.status !== 'completed') return null;
   return (
     <div className="action-row" style={{ marginTop: 8 }}>
@@ -597,10 +720,15 @@ export function DownloadExtras({ task }: { task: DownloadTask }) {
           </a>
         </>
       ) : (
-        <a className="chip" download href={api.downloadExportUrl(task.taskId, 'raw')}>
+        <a className="chip" download href={rawUrl}>
           {t('保存文件')}
         </a>
       )}
+      {task.mediaKind === 'video' && typeof navigator.canShare === 'function' && (
+        <button className="chip" onClick={() => setSharing(true)}>{t('分享')}</button>
+      )}
+      {sharing && <FileActionsDialog label={task.chapterTitle || task.workTitle}
+        loadFile={loadVideo} shareLabel={t('分享')} close={() => setSharing(false)} />}
     </div>
   );
 }
@@ -615,7 +743,7 @@ export function ImportComic() {
     setError('');
     setNotice(t('正在检查漫画文件…'));
     try {
-      if (file.size > 512 * 1024 * 1024) throw Error(t('CBZ文件不能超过512MiB。'));
+      if (file.size > 256 * 1024 * 1024) throw Error(t('CBZ文件不能超过256MiB。'));
       await api.importCbzFile(file);
       changed();
       setNotice(t('漫画已导入（已解析 ComicInfo.xml 元数据），可从下载列表离线打开。'));

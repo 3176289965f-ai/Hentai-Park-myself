@@ -161,6 +161,8 @@ Las fuentes que permiten acceso anónimo pero requieren iniciar sesión para las
 
 ### Opciones
 
+El cliente reserva `siteUserAgent`, `siteRequestHeaders` y `siteCookieImport`. Los complementos no declaran estos ajustes ni pueden leerlos mediante `this.config`.
+
 `feeds[].options`, `searchFilters` y `settings` comparten formato:
 
 ```js
@@ -351,6 +353,8 @@ Implementa `searchSuggestions(keyword, context = {})` para exportar `capabilitie
 ### Listas: `feed` / `search`
 
 Usa `coverImages` si la publicación carece de portada estándar. `authorSearch` acepta una consulta o la URL verificada del autor.
+
+Un resultado `type: "search"` para la lista completa de un creador puede incluir `authorPlaylist: true`. La fuente debe implementar `videos` y devolver todas las páginas del mismo creador mediante `searchLink`, en el orden del sitio. Android puede guardar la lista localmente.
 
 ```js
 {

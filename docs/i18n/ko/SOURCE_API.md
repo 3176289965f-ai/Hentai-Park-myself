@@ -161,6 +161,8 @@ return { browser: {
 
 ### 옵션 정의
 
+`siteUserAgent`, `siteRequestHeaders`, `siteCookieImport`는 클라이언트의 예약 키입니다. 플러그인은 이 사이트 설정을 선언하지 않으며 `this.config`로 값을 읽을 수 없습니다.
+
 `feeds[].options`, `searchFilters`, `settings`는 같은 형식을 씁니다.
 
 ```js
@@ -340,6 +342,8 @@ async resolveGameResource(workId, resourceId, channelId) {}
 ### 목록: `feed` / `search`
 
 표준 표지가 없는 게시물은 원본의 `coverImages`를 사용할 수 있습니다. `authorSearch`에는 검색 조건이나 확인된 작가 URL을 전달합니다.
+
+제작자의 전체 목록을 제공하는 `type: "search"` 결과는 `authorPlaylist: true`를 설정할 수 있습니다. 플러그인은 `videos`를 지원하고 `searchLink`로 동일 제작자의 모든 페이지를 사이트 순서대로 반환해야 합니다. Android는 재생목록을 로컬에 저장할 수 있습니다.
 
 ```js
 {

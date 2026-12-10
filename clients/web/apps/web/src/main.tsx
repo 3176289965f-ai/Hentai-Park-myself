@@ -20,7 +20,8 @@ import './refactor-ux.css';
 import appIcon from './app-icon.png';
 import { allPages, api, request, subscribeEvents, type Session } from './api.js';
 import {
-  CategoryNames,
+  CategoryCatalog,
+  type LibraryCategory,
   KeepAliveView,
   SourceCatalog,
   SourceNames,
@@ -51,6 +52,7 @@ import { DiscoverPage } from './pages/discover-page.js';
 import { OfflinePage } from './data-controls.js';
 import { DownloadsPage } from './pages/downloads-page.js';
 import { LibraryPage } from './pages/library-page.js';
+import { CommentLinkDestination } from './content-controls.js';
 import { PreferenceSettingsContext as PreferenceContext, PreferencesProvider, usePreferences } from './preferences.js';
 import { SettingsPage, settingsSectionTitles } from './settings-page.js';
 
@@ -65,6 +67,7 @@ const AlbumPage = lazy(() => import('./pages/album-page.js').then((m) => ({ defa
 const RankingsPage = lazy(() => import('./rankings.js').then((m) => ({ default: m.RankingsPage })));
 const SubscriptionsPage = lazy(() => import('./subscriptions-page.js').then((m) => ({ default: m.SubscriptionsPage })));
 const ChannelPage = lazy(() => import('./extended-pages.js').then((m) => ({ default: m.ChannelPage })));
+const GameDownloadRecovery = lazy(() => import('./extended-pages.js').then((m) => ({ default: m.GameDownloadRecovery })));
 const PostPage = lazy(() => import('./extended-pages.js').then((m) => ({ default: m.PostPage })));
 const TavernLibraryPage = lazy(() => import('./extended-pages.js').then((m) => ({ default: m.TavernLibraryPage })));
 const LogsPage = lazy(() => import('./pages/logs-and-licenses.js').then((m) => ({ default: m.LogsPage })));
@@ -91,6 +94,7 @@ function SessionGate() {
       setInitialSettings(undefined);
       return;
     }
+    if (session.locked) return;
     let live = true;
     void api
       .settings()
@@ -150,16 +154,18 @@ function SessionGate() {
 
   if (session?.authenticated && session.locked === true) {
     return (
-      <AppLockGate initialLocked>
+      <AppLockGate initialLocked onUnlock={refresh}>
         <div style={{ minHeight: '100dvh' }} />
       </AppLockGate>
     );
   }
-  if (session?.authenticated && ageConfirmed === true && initialSettings?.onboarded === false) {
+  if (session?.authenticated && ageConfirmed === true && initialSettings &&
+      initialSettings.onboardingCompleted !== true && initialSettings.onboarded !== true) {
     return (
       <WebOnboarding
         initial={initialSettings}
-        onComplete={() => setInitialSettings((value) => ({ ...(value ?? {}), onboarded: true, onboardingCompleted: true }))}
+        session={session}
+        onComplete={() => setInitialSettings((value) => ({ ...value, onboardingCompleted: true }))}
       />
     );
   }
@@ -247,30 +253,54 @@ function SessionGate() {
   );
 }
 
-function WebOnboarding({ initial, onComplete }: { initial: Record<string, unknown>; onComplete: () => void }) {
+function WebOnboarding({ initial, session, onComplete }: { initial: Record<string, unknown>; session: Session; onComplete: () => void }) {
   const [step, setStep] = useState<'privacy' | 'interests'>('privacy');
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+  const [failure, setFailure] = useState<{ message: string; categories: string[] } | null>(null);
   const [blur, setBlur] = useState(initial.coverBlur === true);
   const [lock, setLock] = useState(initial.appLockEnabled === true);
-  const [categories, setCategories] = useState<string[]>(
-    Array.isArray(initial.homeCategories) ? initial.homeCategories.filter((item): item is string => typeof item === 'string') : [],
-  );
+  const [hasPin, setHasPin] = useState(Boolean(session.hasPin));
+  const [pin, setPin] = useState('');
+  const [pinError, setPinError] = useState('');
+  const showPin = lock && !hasPin;
+  const needsPin = showPin && (!session.hasInstanceCredential || pin.length > 0);
+  const [categories, setCategories] = useState<string[]>(() => {
+    const saved = initial.homeCategories;
+    const selected = Array.isArray(saved) ? domainOrder.filter((key) => saved.includes(key)) : [];
+    return selected.length ? selected : [...domainOrder];
+  });
 
-  const finish = async (nextCategories = categories) => {
+  const continuePrivacy = async () => {
+    if (needsPin) {
+      setBusy(true);
+      try {
+        await api.session.setAppLockPin(pin.trim());
+        setHasPin(true);
+        setPin('');
+      } catch (reason) {
+        setPinError(errorMessage(reason));
+        return;
+      } finally {
+        setBusy(false);
+      }
+    }
+    setPinError('');
+    setStep('interests');
+  };
+
+  const finish = async (nextCategories: string[]) => {
     setBusy(true);
-    setError('');
+    setFailure(null);
     try {
       await api.updateSettings({
         coverBlur: blur,
         appLockEnabled: lock,
         homeCategories: nextCategories,
-        onboarded: true,
         onboardingCompleted: true,
       });
       onComplete();
     } catch (reason) {
-      setError(errorMessage(reason));
+      setFailure({ message: errorMessage(reason), categories: nextCategories });
     } finally {
       setBusy(false);
     }
@@ -297,9 +327,22 @@ function WebOnboarding({ initial, onComplete }: { initial: Record<string, unknow
             </label>
             <label className="settings-toggle">
               <span>{t('启用应用锁')}</span>
-              <input type="checkbox" role="switch" checked={lock} onChange={(event) => setLock(event.target.checked)} />
+              <input type="checkbox" role="switch" checked={lock} disabled={busy} onChange={(event) => {
+                setLock(event.target.checked);
+                setPinError('');
+                setPin('');
+              }} />
             </label>
-            <button className="primary-link" onClick={() => setStep('interests')}>
+            {showPin && (
+              <label>
+                {t('设置应用锁 PIN（推荐）')}
+                <input type="password" autoComplete="new-password" minLength={4} maxLength={64}
+                  placeholder={t('至少 4 位字符')} value={pin} disabled={busy}
+                  onChange={(event) => setPin(event.target.value)} />
+              </label>
+            )}
+            {pinError && <StatusMessage tone="danger" title={t('操作未完成，请重试。')}>{pinError}</StatusMessage>}
+            <button className="primary-link" disabled={busy || (needsPin && pin.trim().length < 4)} onClick={() => void continuePrivacy()}>
               {t('继续')}
             </button>
           </>
@@ -309,22 +352,20 @@ function WebOnboarding({ initial, onComplete }: { initial: Record<string, unknow
             <p>{t('选择后会用于发现页的默认内容分类；也可以跳过。')}</p>
             <div className="multi-pill-group" style={{ marginBottom: 20 }}>
               {domainOrder.map((category) => {
-                const checked = categories.length === 0 || categories.includes(category);
+                const checked = categories.includes(category);
                 return (
                   <button
                     key={category}
                     type="button"
                     className={`chip ${checked ? 'active' : ''}`}
                     aria-pressed={checked}
-                    onClick={() =>
+                    disabled={busy}
+                    onClick={() => {
+                      setFailure(null);
                       setCategories((current) =>
-                        checked
-                          ? current.length === 0
-                            ? domainOrder.filter((item) => item !== category)
-                            : current.filter((item) => item !== category)
-                          : [...new Set([...current, category])]
-                      )
-                    }
+                        current.includes(category) ? current.filter((item) => item !== category) : [...current, category]
+                      );
+                    }}
                   >
                     {t(categoryLabels[category] ?? category)}
                   </button>
@@ -332,22 +373,23 @@ function WebOnboarding({ initial, onComplete }: { initial: Record<string, unknow
               })}
             </div>
             <div className="action-row">
-              <button className="chip" onClick={() => setStep('privacy')}>
+              <button className="chip" disabled={busy} onClick={() => { setFailure(null); setStep('privacy'); }}>
                 {t('上一步')}
               </button>
               <button className="chip" disabled={busy} onClick={() => void finish([])}>
                 {t('跳过')}
               </button>
-              <button className="primary-link" disabled={busy} onClick={() => void finish()}>
+              <button className="primary-link" disabled={busy || categories.length === 0}
+                onClick={() => void finish(categories.length === domainOrder.length ? [] : categories)}>
                 {busy ? t('正在保存') : t('完成')}
               </button>
             </div>
           </>
         )}
-        {error ? (
+        {failure ? (
           <StatusMessage tone="danger" title={t('操作未完成，请重试。')}>
-            {error}
-            <button className="chip" onClick={() => void finish()}>
+            {failure.message}
+            <button className="chip" disabled={busy} onClick={() => void finish(failure.categories)}>
               {t('重试')}
             </button>
           </StatusMessage>
@@ -368,23 +410,17 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
       pluginText(item.manifest ?? {}, String(item.manifest?.name ?? item.source)),
     ]),
   );
-  const [categoryNames, setCategoryNames] = useState<Record<string, string>>({});
-
-  useEffect(() => {
-    let active = true;
-    const load = () =>
-      void request<{ items: Array<{ id: string; name: string }> }>('/api/v1/categories')
-        .then((value) => {
-          if (active) setCategoryNames(Object.fromEntries(value.items.map((item) => [item.id, item.name])));
-        })
-        .catch(() => {});
-    load();
-    window.addEventListener('hp:server-update', load);
-    return () => {
-      active = false;
-      window.removeEventListener('hp:server-update', load);
-    };
-  }, []);
+  const [categoryAttempt, setCategoryAttempt] = useState(0);
+  const categoryVersion = useServerVersion(['collection.changed', 'backup.restored', 'sync.required']);
+  const categories = useAsync(
+    (signal) => request<{ items: LibraryCategory[] }>('/api/v1/categories', { signal }),
+    [], undefined, { refreshKey: categoryVersion + categoryAttempt },
+  );
+  const items = categories.data?.items ?? [];
+  const categoryCatalog = {
+    items, names: Object.fromEntries(items.map(({ id, name }) => [id, name])),
+    loading: categories.loading, error: categories.error, retry: () => setCategoryAttempt(value => value + 1),
+  };
 
   const [location, setLocation] = useState(currentRoute());
   const shared = useSharedState();
@@ -642,7 +678,10 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
   const navigate = useCallback((to: string, replace = false) => {
     if (to === currentRoute()) return;
     if (!window.dispatchEvent(new CustomEvent('hp:before-navigate', { cancelable: true }))) return;
-    if (replace) {
+    if (window.history.state?.hpDismissId) {
+      // 弹层已经占了一次历史记录。进入目标后，后退应直接抵达打开弹层的页面。
+      window.history.replaceState({ hpFrom: currentRoute() }, '', to);
+    } else if (replace) {
       window.history.replaceState({}, '', to);
     } else {
       recordInternalPush();
@@ -666,7 +705,7 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
     <PreferenceContext.Provider value={preferences.settings}>
       <SourceCatalog.Provider value={sourceNameState}>
         <SourceNames.Provider value={sourceNames}>
-          <CategoryNames.Provider value={categoryNames}>
+          <CategoryCatalog.Provider value={categoryCatalog}>
             <div
               data-navigation-collapsed={navigationCollapsed}
               className={'app-shell' + (rootNavigation ? ' has-root-navigation' : '') + (isConsuming ? ' is-consuming' : '')}
@@ -846,7 +885,7 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
                 />
               ) : null}
             </div>
-          </CategoryNames.Provider>
+          </CategoryCatalog.Provider>
         </SourceNames.Provider>
       </SourceCatalog.Provider>
     </PreferenceContext.Provider>
@@ -925,13 +964,13 @@ function LocationTrail({ location, navigate }: { location: string; navigate: (ur
   );
 }
 
-function GlobalStatus({ syncError, navigate }: { syncError: string; navigate: (to: string) => void }) {
-  const shared = useSharedState();
+function ConnectionNotice() {
   const [online, setOnline] = useState(navigator.onLine);
-  const updates = useAsync(() => api.subscriptions({ limit: 1 }), []);
-  const unread = Number(updates.data?.unreadCount ?? 0);
   useEffect(() => {
-    const update = () => setOnline(navigator.onLine);
+    const update = () => {
+      setOnline(navigator.onLine);
+      if (navigator.onLine) window.dispatchEvent(new Event('hp:retry-read'));
+    };
     window.addEventListener('online', update);
     window.addEventListener('offline', update);
     return () => {
@@ -939,6 +978,15 @@ function GlobalStatus({ syncError, navigate }: { syncError: string; navigate: (t
       window.removeEventListener('offline', update);
     };
   }, []);
+  return online ? null : <aside className="instance-status" role="status">
+    {t('浏览器离线。已载入的页面可以查看，读取实例文件和保存更改需要重新连接。')}
+  </aside>;
+}
+
+function GlobalStatus({ syncError, navigate }: { syncError: string; navigate: (to: string) => void }) {
+  const shared = useSharedState();
+  const updates = useAsync(() => api.subscriptions({ limit: 1 }), []);
+  const unread = Number(updates.data?.unreadCount ?? 0);
   const pending = Object.values(shared.downloads).filter((task) => !['completed', 'cancelled'].includes(task.status)).length;
   return (
     <>
@@ -956,9 +1004,9 @@ function GlobalStatus({ syncError, navigate }: { syncError: string; navigate: (t
           {t('下载')} {pending}
         </a>
       ) : null}
-      {!online || syncError ? (
+      {navigator.onLine && syncError ? (
         <span className="instance-status" role="status">
-          {!online ? t('浏览器离线') : t('同步异常')}
+          {t('同步异常')}
         </span>
       ) : null}
     </>
@@ -1057,7 +1105,7 @@ function RouterSwitch({ location, navigate }: { location: string; navigate: (to:
       ) : null}
       {mountedRoots.downloads ? (
         <KeepAliveView active={isDownloadsRoot}>
-          <DownloadsPage navigate={navigate} />
+          <DownloadsPage active={isDownloadsRoot} navigate={navigate} />
         </KeepAliveView>
       ) : null}
       {mountedRoots.settings ? (
@@ -1068,7 +1116,11 @@ function RouterSwitch({ location, navigate }: { location: string; navigate: (to:
 
       {!isAnyRoot ? (
         <Suspense fallback={<StatusMessage title={t('正在加载')} />}>
-          {path === '/sites' ? (
+          {path === '/open-comment' ? (
+            <CommentLinkDestination />
+          ) : path === '/game-download' ? (
+            <GameDownloadRecovery />
+          ) : path === '/sites' ? (
             <DiscoverPage sitesOnly navigate={navigate} />
           ) : path === '/history' ? (
             <LibraryPage view={params.get('mode') === 'continue' ? 'continue' : 'history'} category="" navigate={navigate} />
@@ -1121,12 +1173,14 @@ function RouterSwitch({ location, navigate }: { location: string; navigate: (to:
               key={path}
               parts={path.split('/').slice(2)}
               directory={params.get('directory') ?? undefined}
+              requestedChapter={params.get('chapter') ?? undefined}
               navigate={navigate}
               renderArticleReader={(parts) => <ReaderPage key={parts.join(':')} mode="read" parts={parts} navigate={navigate} embedded />}
             />
           ) : path.startsWith('/read/') || path.startsWith('/watch/') ? (
             <ReaderPage
-              key={path}
+              key={JSON.stringify([path, params.get('page')])}
+              requestedPage={Number(params.get('page'))}
               mode={path.startsWith('/watch/') ? 'watch' : 'read'}
               parts={path.split('/').slice(2)}
               navigate={navigate}
@@ -1177,6 +1231,7 @@ if (
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ConfirmProvider translate={t}>
+      <ConnectionNotice />
       <SessionGate />
       <ToastHost />
     </ConfirmProvider>

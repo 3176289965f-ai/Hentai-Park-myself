@@ -48,6 +48,7 @@ export function AuthorizedImage({
   retryLabel?: string;
 }) {
   const canvas = useRef<HTMLCanvasElement | null>(null);
+  const imageRef = useRef<HTMLImageElement>(null);
   const root = useRef<HTMLDivElement | null>(null);
   const [near, setNear] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -96,7 +97,6 @@ export function AuthorizedImage({
   }, [active]);
 
   useEffect(() => {
-    setCanvasReady(false);
     setError(undefined);
     if ((!near && !controlled) || !active || !authorization || direct) return;
     setFallbackToken(undefined);
@@ -114,7 +114,7 @@ export function AuthorizedImage({
       live = false;
       abort.abort();
     };
-  }, [authorization, direct, retryGeneration, attempt, near, controlled, active, cropMargins]);
+  }, [authorization, direct, retryGeneration, attempt, near, controlled, active]);
 
   const shouldRender = (near || controlled) && active;
   const resolvedSrc = !shouldRender
@@ -124,6 +124,30 @@ export function AuthorizedImage({
       : fallbackToken
         ? mediaUrl(fallbackToken)
         : undefined;
+
+  const renderImage = useCallback((image: HTMLImageElement) => {
+    try {
+      if (transform && canvas.current) {
+        restoreImage(canvas.current, image, transform);
+        if (cropMargins) {
+          const tmp = document.createElement('canvas');
+          if (cropComicMargins(tmp, canvas.current)) {
+            canvas.current.width = tmp.width;
+            canvas.current.height = tmp.height;
+            canvas.current.getContext('2d')?.drawImage(tmp, 0, 0);
+          }
+        }
+        setCanvasReady(true);
+      } else if (cropMargins && canvas.current) {
+        setCanvasReady(cropComicMargins(canvas.current, image));
+      } else setCanvasReady(false);
+    } catch (reason) { setError(errorMessage(reason)); }
+  }, [transform, cropMargins]);
+  useEffect(() => {
+    const image = imageRef.current;
+    if (resolvedSrc && image?.complete && image.naturalWidth && image.currentSrc === image.src) renderImage(image);
+    else setCanvasReady(false);
+  }, [resolvedSrc, renderImage]);
 
   return (
     <div
@@ -148,6 +172,7 @@ export function AuthorizedImage({
         <>
           {needsCanvas ? <canvas ref={canvas} role="img" aria-label={alt} hidden={!canvasReady} /> : null}
           <img
+            ref={imageRef}
             src={resolvedSrc}
             crossOrigin={needsCanvas ? 'use-credentials' : undefined}
             alt={needsCanvas && canvasReady ? '' : alt}
@@ -157,27 +182,10 @@ export function AuthorizedImage({
             decoding="async"
             onError={() => setError(t('图片加载失败，请重试。'))}
             onLoad={(event) => {
-              try {
-                if (transform && canvas.current) {
-                  restoreImage(canvas.current, event.currentTarget, transform);
-                  if (cropMargins) {
-                    const tmp = document.createElement('canvas');
-                    if (cropComicMargins(tmp, canvas.current)) {
-                      canvas.current.width = tmp.width;
-                      canvas.current.height = tmp.height;
-                      canvas.current.getContext('2d')?.drawImage(tmp, 0, 0);
-                    }
-                  }
-                  setCanvasReady(true);
-                } else if (cropMargins && canvas.current) {
-                  setCanvasReady(cropComicMargins(canvas.current, event.currentTarget));
-                }
-                if (scrollAtRetry.current !== undefined) {
-                  window.scrollTo({ top: scrollAtRetry.current, behavior: 'auto' });
-                  scrollAtRetry.current = undefined;
-                }
-              } catch (reason) {
-                setError(errorMessage(reason));
+              renderImage(event.currentTarget);
+              if (scrollAtRetry.current !== undefined) {
+                window.scrollTo({ top: scrollAtRetry.current, behavior: 'auto' });
+                scrollAtRetry.current = undefined;
               }
             }}
           />
@@ -868,7 +876,9 @@ export function ReaderContent({
   if (pages.length) {
     return (
       <ImageReaderLayout
+        key={JSON.stringify([reader.source,reader.workId])} source={reader.source} workId={reader.workId}
         count={pages.length}
+        pageTransform={index => pages[index]?.transform}
         title={reader.workTitle + ' · ' + reader.title}
         initialPage={initialPage}
         onPageChange={onPageChange}
@@ -921,12 +931,14 @@ export function ReaderPage({
   navigate,
   embedded = false,
   active = true,
+  requestedPage = 0,
 }: {
   mode: 'read' | 'watch';
   parts: string[];
   navigate: (to: string) => void;
   embedded?: boolean;
   active?: boolean;
+  requestedPage?: number;
 }) {
   const source = decodeURIComponent(parts[0] ?? '');
   const workId = decodeURIComponent(parts[1] ?? '');
@@ -957,18 +969,12 @@ export function ReaderPage({
 
   const shared = useSharedState();
   const progressKey = chapterIdentityKey({ source, workId, chapterId });
-  const initialPage =
-    localPage?.key === progressKey
-      ? localPage.page
-      : Math.max(
-          0,
-          Math.min(
-            (state.data?.pages?.length ?? 1) - 1,
-            Number(new URLSearchParams(window.location.search).get('page')) > 0
-              ? Math.floor(Number(new URLSearchParams(window.location.search).get('page'))) - 1
-              : state.data?.pageProgress ?? 0,
-          ),
-        );
+  const pageCount = state.data?.blocks?.length ?? state.data?.pages?.length ?? 0;
+  const previewIndex = Number.isSafeInteger(requestedPage) && requestedPage > 0 && pageCount
+    ? Math.min(requestedPage, pageCount) - 1
+    : undefined;
+  const initialPage = localPage?.key === progressKey ? localPage.page
+    : previewIndex ?? Math.max(0, Math.min(pageCount - 1, state.data?.pageProgress ?? 0));
 
   const queue = useRef(Promise.resolve());
   const progressVersions = useRef(new Map<string, number>());
@@ -1013,7 +1019,7 @@ export function ReaderPage({
         }
       });
     },
-    [active, source, workId, chapterId, progressKey, mode, shared.incognito, state.data?.category, state.data?.pages?.length],
+    [active, source, workId, chapterId, progressKey, mode, shared.incognito, state.data?.category, state.data?.blocks?.length, state.data?.pages?.length],
   );
 
   const pageSave = useRef<{ page: number; save: () => void } | undefined>(undefined);
@@ -1035,6 +1041,15 @@ export function ReaderPage({
     },
     [persist, progressKey, flushPage],
   );
+
+  const openedPreview = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!active || previewIndex === undefined) return;
+    const target = JSON.stringify([progressKey, previewIndex]);
+    if (openedPreview.current === target) return;
+    openedPreview.current = target;
+    savePage(previewIndex);
+  }, [active, previewIndex, progressKey, savePage]);
 
   useEffect(() => {
     const hidden = () => {

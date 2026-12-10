@@ -161,6 +161,8 @@ return { browser: {
 
 ### 選項定義
 
+站點設定中的 `siteUserAgent`、`siteRequestHeaders` 和 `siteCookieImport` 由用戶端保留。外掛無需宣告這些欄位，也無法透過 `this.config` 讀取它們。
+
 `feeds[].options`、`searchFilters`、`settings` 使用同一種格式：
 
 ```js
@@ -340,6 +342,8 @@ async resolveGameResource(workId, resourceId, channelId) {}
 ### 列表：`feed` / `search`
 
 貼文缺少標準封面時可提供原站的 `coverImages`。`authorSearch` 接受查詢或已確認的作者網址。
+
+對於完整的作者影片清單，`type: "search"` 結果可附加 `authorPlaylist: true`。外掛須實作 `videos`，並透過 `searchLink` 依原站順序回傳同一作者的全部分頁。Android 可將結果儲存為本機播放清單。
 
 ```js
 {

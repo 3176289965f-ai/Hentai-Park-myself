@@ -1,8 +1,8 @@
-# Web 领域数据模型
+> 路径约定：本文 `apps/`、`packages/`、`scripts/` 相对 `clients/web`；共享插件协议为 [SOURCE_API](../SOURCE_API.md)。历史测试路径属于原 Web 工作区，仅作证据引用，当前验证见 [ACCEPTANCE](ACCEPTANCE.md)。
 
-文中的 `apps/`、`packages/`、`scripts/` 均相对于 `clients/web/`。参见[插件协议](../SOURCE_API.md)和[验证方法](ACCEPTANCE.md)。
+# Web 领域数据模型（CORE-003）
 
-## SQLite 表与迁移
+## SQLite 实现（DATA-001）
 
 Web API 使用 Node.js `node:sqlite` 的 `DatabaseSync`。生产入口 `scripts/runtime.mjs` 以 `DATA_DIR/web.sqlite` 为默认数据库，`DATA_DIR` 默认指向仓库的 `data/`，`WEB_DB_PATH` 可显式覆盖。连接初始化固定执行 WAL、5 秒 busy timeout、foreign keys 和 synchronous=NORMAL；当前 `PRAGMA user_version` 为 15。启动时所有待执行迁移在同一个 `BEGIN IMMEDIATE` 事务中完成，失败回滚整批并关闭连接；未知高版本拒绝启动。运行时每 6 小时执行 `pruneMaintenance()` 清理过期的 `domain_events`、`event_outbox`、`idempotency_records` 与 `subscription_checks`。
 
@@ -46,6 +46,10 @@ DATA-002 的 worker 以 `domain_events` 为不可变事件源，通过 `event_ou
 
 ## 作品、分类、能力与历史
 
+在线和离线漫画共用作品级阅读方向。客户端按来源与作品 ID 读取 `GET /api/v1/works/:source/:workId/reader-mode`，写入同一路径时使用 PUT，携带 `mode`、作品 `version` 与 `requestKey`。方向为空表示跟随全局设置。设为默认只更新全局阅读方向；跟随默认只清除当前作品的覆盖。并发版本冲突返回 409。
+
+Web 在既有 SQLite 卷中添加可空的 `works.reader_mode`，保留 Schema 16 的读写入口。Web JSON 备份用作品元数据内的 `localReaderMode` 携带该项，导入后还原为本地列。缺少此字段的旧备份在合并时保留现有选择，显式空值恢复跟随默认。`.parkbak` 沿用作品的 `readerMode` 字段。
+
 跨站迁移在一个 SQLite 写事务中合并目标收藏、分类、章节进度、历史和小说笔记。章节只按标题或章节编号在两侧都唯一时匹配；目标已有进度取较新值。任一带进度的旧章节无法无歧义匹配时保留原收藏，避免迁移造成数据丢失。
 
 `mediaKind` 只描述阅读、播放、音声、游戏或内容渲染方式，固定值包括 `comic`、`article`、`novel`、`video`、`voice`、`game`、`tavern`、`mixed`、`unknown`；它不能把 `comic` 改名为 `manga`。`category`/`sourceCategory` 描述来源分类，支持 feed、article、doujin、gallery、illustration、anime、aiDrama、jav、adult、shortvideo、recording、live、asmr、novel、tavern、game、onlineGame、other，二者不能混为一谈。`metadataOnly`、`reverseSearchOnly`、`rankingOnly` 是 `CapabilitySnapshot` 能力限制，不是普通作品分类。
@@ -57,6 +61,8 @@ DATA-002 的 worker 以 `domain_events` 为不可变事件源，通过 `event_ou
 历史继承 `WorkIdentity`，`chapterId`、`chapterTitle`、`page`、`pageCount`、`position` 都可选，因此可以表达作品级历史、章节级历史、单集视频和无章节作品。`Chapter` 仍独立保存阅读状态、页进度以及视频位置/时长，阅读和视频语义互不覆盖。
 
 ## 下载状态机与租约 fencing
+
+下载目录逐条解析录制信息。损坏行可重读，确认仅移除记录时在同一事务中重新校验版本、录制内容、租约和删除意图。该操作保留磁盘文件、章节和历史。普通下载任务继续使用文件删除意图。作品封面元数据不能解析时，下载列表仍可显示章节。
 
 允许迁移如下：
 
@@ -95,17 +101,17 @@ queued/running/paused/failed --cancel--> cancelling --cancelled--> cancelled
 
 ## 可重复验证
 
-从 `clients/web/` 运行 `pnpm typecheck` 和 `pnpm build`。涉及持久化的改动还需在独立数据目录中重启服务，核对恢复后的记录。
+历史领域测试编译领域包并运行行为测试，临时目录由根目录 `/test/` 忽略规则保护。包的 scripts 目前只提供 typecheck，不提供不存在的 package test 入口。正式构建使用 `pnpm build`，类型检查使用 `pnpm typecheck`；两者都不能替代领域行为与集成功能验证。
 
-## 下载、订阅和会话的一致性
+## DATA-004/005 服务约束
 
 下载控制只允许冻结状态机定义的迁移，暂停、恢复、重试、取消和删除意图均使用 `operation + requestKey` 幂等记录；worker 扫描不会执行 `paused` 任务，`cancelling` 任务在安全点收敛为 `cancelled`。删除意图在文件删除与任务清理完成后才标记完成，重启时可继续处理。
 
 订阅检查依据明确的 baseline 标记决定首次检查，不能用 seen 条目是否非空推断。后续新内容才写入 `subscription_events`，检查本身另发已有类型的状态事件。事件已读使用实例共享的 `event_read_states(eventId)` 唯一键，多标签通过 SSE 同步；重复标记不产生第二条状态或重复事件。软删除订阅保留历史事件，禁用状态不参与调度；重新创建相同目标时重新建立基线。
 
-Server 会话使用 `HttpOnly; Secure; SameSite=Strict` 会话 Cookie 与独立 CSRF Cookie；写请求检查 Origin、CSRF 和进程级速率窗口。设置保存使用单调版本号，年龄确认、应用锁和锁定超时在 API 边界校验。备份导入在事务 savepoint 中合并，任意记录失败会回滚整个导入。诊断不包含 Cookie、Token、签名 URL 和私有内容。导出站点账号和 Cookie 需要用户显式选择对应分区。
+Server 会话使用 `HttpOnly; Secure; SameSite=Strict` 会话 Cookie 与独立 CSRF Cookie；写请求检查 Origin、CSRF 和进程级速率窗口。设置保存使用单调版本号，年龄确认、应用锁和锁定超时在 API 边界校验。备份导入在事务 savepoint 中合并，任意记录失败会回滚整个导入。诊断不包含 Cookie、Token、签名 URL 和私有内容；默认备份同样排除凭据，显式 accounts/cookies 分区才包含用户选择的持久敏感数据。
 
-## 插件宿主与任务恢复
+## DATA-006/007 适配与恢复
 
 SourceHost 适配器只发送稳定的 `source + workId + chapterId + variant + resourceKey` 或 `source + dimension + target` 身份；响应会再次校验身份。网络、超时和宿主不可用错误可重试，认证/验证/协议/身份错误为永久失败。没有 SourceHost 时 API 返回稳定的不可用错误，不伪造成功结果。
 
@@ -117,17 +123,27 @@ worker 停止时先停止新扫描并取消活动调用，等待有超时与信�
 
 导入先严格校验全部结构，再在同一 savepoint 中按稳定身份合并。缺失外键、未知字段、临时授权、签名 URL 或任意本地 path 都不能静默跳过。已有较新的阅读进度和未选中的本地数据保留；恢复的源注册保持禁用，只有可信安装的插件可运行。JSON 下载分区不含真实文件、租约和活跃检查点，恢复后明确标记 `BACKUP_FILES_NOT_INCLUDED`，不能宣称离线文件已经恢复。包含文件与插件私有状态的实例搬迁须迁移完整持久化目录，并停止写入后复制 SQLite 及其必要状态；不导入移动端资产。
 
-## 持久化与恢复验证
+## 集成验证证据边界
 
-验证时分别检查 HTTP 文件内容、服务重启后的持久化、工作进程意外退出、租约、图片解码和数据目录迁移。备份需核对往返恢复及失败回滚。记录方法见[Web 验证方法](ACCEPTANCE.md)。
+`test/int-worker.mjs`、`test/int-worker-process.mjs`、`test/int-worker-encrypted-image.mjs`、`test/int-worker-data-root.mjs` 覆盖真实 HTTP 文件字节、持久化重开、进程强杀恢复、租约、图片解密与物理根迁移；`test/int-backup.mjs` 覆盖数据库往返和导入失败回滚。这些受忽略目录保护的专项证据不能替代外部站点账号、Docker 平台及全部产品功能的最终验收，最终结论以[验收边界](ACCEPTANCE.md) 为准。
 
 
-## 数据库迁移 10 至 15
+## 迁移10至15
 
-迁移10新增小说UTF-16位置、小说笔记、分类排序、作品真实内容更新时间、订阅跨批扫描/内容关联及词包/酒馆持久化；将旧viewer/tab任一已读合并为eventId单事实。迁移11新增有限直播录制参数和反搜结果历史；迁移12新增用户显式保存的私有查询图，迁移13保存酒馆会话的非秘密设置；迁移14新增独立模型连接及世界书术语包；迁移15新增 `download_files.sha256`、`subscriptions.label`、`subscription_events.post_snapshot_json` 以及高频查询复合索引。下载实时速率与字节遥测通过内存态 `download.telemetry` SSE 通道按 1Hz 推送，不写入持久化 `domain_events`。备份除原生 `hentai-park-web-backup` JSON 外，支持读写 `.parkbak` Gzip 归档；原生顶层分区映射收藏分类、章节与历史、小说 UTF-16 位置和标注、订阅目标、酒馆资源与会话、共用设置和选定的站点凭据。Web 专用数据保存在内嵌 webBackup。跨端备份的验证方法见[Web 验证方法](ACCEPTANCE.md)。旧迁移历史保持，未知高版本仍拒绝。
+迁移10新增小说UTF-16位置、小说笔记、分类排序、作品真实内容更新时间、订阅跨批扫描/内容关联及词包/酒馆持久化；将旧viewer/tab任一已读合并为eventId单事实。迁移11新增有限直播录制参数和反搜结果历史；迁移12新增用户显式保存的私有查询图，迁移13保存酒馆会话的非秘密设置；迁移14新增独立模型连接及世界书术语包；迁移15新增 `download_files.sha256`、`subscriptions.label`、`subscription_events.post_snapshot_json` 以及高频查询复合索引。下载实时速率与字节遥测通过内存态 `download.telemetry` SSE 通道按 1Hz 推送，不写入持久化 `domain_events`。备份除原生 `hentai-park-web-backup` JSON 外，支持与 Android 客户端双向互通的 `.parkbak` Gzip 归档导出与导入。旧迁移历史保持，未知高版本仍拒绝。
 
-漫画同章节版本下合并最大页码，非法页码拒绝；视频允许有效回看；小说以服务器实际正文长度约束UTF-16偏移。作品抓取时间和contentUpdatedAt分开，首次完整目录建立基线不当作新章节更新。
+发现分类沿用空数组表示全部。外观设置按次保存分类选择和分区顺序，至少保留一个分类。恢复默认顺序仅更新 `domainOrder`，保留已选分类和站点顺序。
+
+发现页的公共相册沿用站点当前推荐目录及其默认筛选。相册按用户本地日历的首尾日期筛选，确认后生效。刷新重新读取同一范围的第一页，追加失败重试原游标。返回原相册时恢复该浏览历史条目的筛选和可复用结果。列数和默认折叠状态随用户设置保存。
+
+漫画按当前章节版本保存最后阅读页。向前或向后翻页同时更新章节位置与历史，重读已读章时保留已读标记。过期版本产生冲突，越界页码被拒绝。视频允许有效回看。小说偏移以服务器实际正文的 UTF-16 长度为界。作品抓取时间和 contentUpdatedAt 分开，首次完整目录建立基线不当作新章节更新。
 
 下载metadata保留kind/format/transform，本地hash校验、完整资源计划指纹、插件内容身份和账号上下文共同决定续取。实际计划变化或本地损坏时重取未完成资产；不能据同URL推断远站内容永远不变。已完成任务不因远站重解析而删除。离线访问不依赖远站或临时授权，仍受本机实例会话与真实路径/大小校验约束。
 
-私有Host文件是当前账号、Cookie和源设置事实；SQL中的source_accounts/source_settings是一次性待导入队列。导出不写镜像，持久失败保留队列，恢复普通源设置保留未导出的密码、账号和Cookie。普通备份不含下载文件，恢复下载元数据明确不可恢复，并提示文件缺失。标签词包独立导入导出，临时媒体/附件缓存不混入业务备份；世界书术语包按原schema2完整放入默认备份。按[备份契约](../DEVELOPMENT.md#数据语义)，模型服务配置与 API 密钥应留在本机。验证 JSON 和解压后的 `.parkbak` 时，也要核对内嵌的 Web 数据。备份专用导入/预览接口上限128MiB，导出使用紧凑JSON并预留封装空间；超过上限明确要求按分区分别导出，确保导出文件可重新导入。
+私有Host文件是当前账号、Cookie和源设置事实；SQL中的source_accounts/source_settings是一次性待导入队列。导出不写镜像，持久失败保留队列，恢复普通源设置保留未导出的密码、账号和Cookie。普通备份不含下载文件，恢复下载元数据明确不可恢复，不假装文件存在。标签词包独立导入导出，临时媒体/附件缓存不混入业务备份；世界书术语包按原schema2完整放入默认备份。模型连接的非秘密设置默认导出，API密钥只有显式选择敏感分区才导出；目标实例以自己的AES-GCM密钥重新加密，绑定endpoint，普通恢复不覆盖未导出的私密列。备份专用导入/预览接口上限128MiB，导出使用紧凑JSON并预留封装空间；超过上限明确要求按分区分别导出，不产生无法重新导入的成功假象。
+
+下载的列表和网格共用作品、章节与筛选。列表标题和网格封面打开筛选范围内最近读过的可用章节；没有阅读记录时按章节顺序打开。列表封面和网格标题打开原作详情。具体章节仍可从展开的章节列表进入。
+
+整部漫画 PDF 导出可在请求中指定 `pagesPerFile`，取 0 到 5000 的整数，0 表示不分卷。未指定时使用保存的 `pdfPagesPerFile`。缺页后返回下载页的重试链接保留本次导出的分卷值。
+
+游戏直连任务在实例数据库保存作品、资源版本与渠道标识、文件名、提取码、解压密码及状态。获取当次链接的凭证仅在内存中使用。游戏成品保存在实例数据目录的 `game-downloads/`，备份完整实例时须连同数据库保存。取消和中断传输不会公开部分文件。

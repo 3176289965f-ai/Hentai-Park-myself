@@ -20,12 +20,13 @@
 
 **[다운로드](https://github.com/twobirdsfly/Hentai-Park/releases/latest)**
 
-**일상적으로 사용하려면 Android 스마트폰 앱을 권장합니다.** 현재 실제 기기에서 기능, 화면 구성, 조작 방식을 검증한 것은 Android 스마트폰 버전뿐입니다. Windows와 iOS 버전에는 Android의 일부 기능이 아직 없습니다.
+HentaiPark는 처음에 Android 휴대폰만을 위해 만들었습니다. **지금도 일상용으로 추천하는 버전은 Android 휴대폰용뿐입니다.** 화면 배치와 조작감을 실기기에서 직접 확인하고 세세하게 다듬은 버전은 휴대폰용이 유일합니다. Android 태블릿과 나머지 플랫폼은 모두 시제품을 검증하는 단계입니다.
 
-- **Android 7.0+** — 대부분의 Android 휴대전화와 태블릿에서는 `arm64-v8a`를 선택하세요.
-- Windows에서는 기기에 맞는 x64 또는 ARM64 설치 파일이나 포터블 ZIP을 선택하세요.
-- iOS 15 이상을 지원합니다. IPA를 설치하려면 서명이 필요합니다. [플랫폼별 차이](PLATFORMS.md#ios)를 확인하세요.
-- Web 버전은 현재 체험용 데모입니다. 일상적으로 사용하는 주 클라이언트로는 권장하지 않습니다. [직접 호스팅](../../../clients/web/DEPLOYMENT.md)할 수 있으며 인스턴스 하나는 한 사람만 사용합니다. 원격 접속에는 HTTPS와 인스턴스 인증 정보가 필요합니다. 기기 간 자동 동기화는 지원하지 않습니다.
+- **Android 휴대폰과 태블릿**에는 Android 7.0 이상용 APK를 설치할 수 있습니다. 대부분의 기기에는 `arm64-v8a`가 맞습니다. 태블릿의 큰 화면 배치와 조작 방식은 아직 검증 중입니다.
+- **iPhone과 iPad**에서는 iOS 또는 iPadOS 15 이상에서 사용해 볼 수 있습니다. 설치하기 전에 IPA에 서명해야 합니다.
+- **Windows**는 x64와 ARM64용 설치 프로그램 및 포터블 ZIP을 제공합니다.
+- **macOS** 네이티브 앱은 개발 중이며 현재 릴리스에는 macOS 설치 파일이 없습니다.
+- **Web**은 1인용으로 [직접 호스팅](../../../clients/web/DEPLOYMENT.md)할 수 있습니다. 원격 접속에는 HTTPS와 인스턴스 인증 정보가 필요합니다. 클라이언트 간 데이터는 자동으로 동기화되지 않습니다.
 
 [플랫폼 및 설치 안내](PLATFORMS.md)
 
@@ -64,6 +65,8 @@ https://github.com/user-attachments/assets/d648927a-e4d6-48e8-b8c0-b77349ffd607
 
 [전체 사이트, 순위 및 이미지 역검색 서비스 보기](SITES.md)
 
+**서드파티 플러그인**은 각 작성자가 독립적으로 배포하고 관리합니다. 이 README에서 추천하는 저장소는 참고용입니다. 플러그인을 설치하거나 업데이트하기 전에 안전성을 직접 판단하세요.
+
 <a id="faq"></a>
 
 ## 제한 사항 및 FAQ
@@ -101,6 +104,14 @@ Issues에 앱 버전, 사이트와 재현 단계를 알려 주세요. 계정, Co
     <img alt="날짜별 Star 수" src="https://api.star-history.com/svg?repos=twobirdsfly/Hentai-Park&amp;type=Date">
   </picture>
 </a>
+
+## 여담
+
+처음엔 친구가 원하는 걸 찾기가 너무 번거롭다고 푸념한 게 계기였어요. 친구한테 작은 장난감 하나 만들어 주려던 건데 이렇게 많은 분이 관심을 가질 줄은 몰랐어요.
+
+Android 버전은 사실 2주쯤 지나니 거의 완성됐어요. 이어서 다른 플랫폼에도 맞춰 볼 생각이었는데, Claude는 제 계정을 막고, Gemini는 툭하면 인증을 요구하고, GPT는 언제든 갑자기 답이 엉뚱해지곤 해서 업데이트가 꽤 늦어졌습니다. 지금은 Android 버전부터 써 보시는 걸 추천해요.
+
+쓰다가 문제가 생기면 [이슈](https://github.com/twobirdsfly/Hentai-Park/issues)로 알려 주세요. 프로젝트 개선을 위한 [PR](https://github.com/twobirdsfly/Hentai-Park/pulls)도 환영합니다.
 
 ---
 

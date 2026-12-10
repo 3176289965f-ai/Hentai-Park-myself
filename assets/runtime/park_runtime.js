@@ -277,6 +277,15 @@
         }
       }
       res.headers = res.headers || {};
+      // 验证文档不能交给插件当作空列表解析。只有原站的只读请求可以恢复。
+      const address = url.site(source, res.url || o.url);
+      const responseType = String(res.headers['content-type'] || '').toLowerCase();
+      const challenge = res.headers['cf-mitigated'] === 'challenge' ||
+        (responseType.includes('text/html') && typeof res.body === 'string' &&
+          /(?:window\.)?_cf_chl_opt\s*=|<form\b[^>]*\bid=["']challenge-form["']/i.test(res.body.slice(0, 65536)));
+      if (address && challenge && ['GET', 'HEAD'].includes(String(o.method).toUpperCase()) && o.body == null && o.bodyBase64 == null) {
+        throw new ParkError(ErrorCode.CONFIRM_REQUIRED, '站点验证暂未完成', {url: address.href, status: res.status});
+      }
       res.ok = res.status >= 200 && res.status < 300;
       res.json = () => {
         try {
@@ -686,6 +695,14 @@
     return result;
   }
 
+  function pluginSettings(settings) {
+    const result = Object.assign({}, settings);
+    delete result.siteUserAgent;
+    delete result.siteRequestHeaders;
+    delete result.siteCookieImport;
+    return result;
+  }
+
   /** Strips functions so that the manifest can cross the bridge as JSON. */
   function manifestOf(def) {
     const pick = (obj) => JSON.parse(JSON.stringify(obj === undefined ? null : obj));
@@ -716,7 +733,12 @@
       postShortVideos: def.postShortVideos === true,
       subscription: pick(def.subscription ? {hint:def.subscription.hint || '',joinedTargets:typeof def.subscription.targets === 'function',joinedCreators:def.subscription.joinedCreators === true,communities:def.subscription.communities === true,communityHint:def.subscription.communityHint || '',communityExample:def.subscription.communityExample || ''} : null),
       updateSubscriptions: pick(def.updateSubscriptions ? {dimensions:def.updateSubscriptions.dimensions} : null),
-      settings: pick(def.settings || []),
+      settings: [
+        ...pick(def.settings || []).filter(setting => !['siteUserAgent', 'siteRequestHeaders', 'siteCookieImport'].includes(setting.key)),
+        {key: 'siteUserAgent', type: 'text', label: '自定义 User-Agent'},
+        {key: 'siteRequestHeaders', type: 'password', label: '自定义请求头（JSON 对象）', secret: true},
+        {key: 'siteCookieImport', type: 'password', label: '导入本站 Cookie（name=value; …）', secret: true},
+      ],
       account: def.account
         ? {
             type: def.account.type,
@@ -1104,7 +1126,7 @@
       const entry = sources[key];
       if (!entry) throw new ParkError(ErrorCode.CONFIG, '站点未加载');
       const def = entry.def;
-      def.settings_ = Object.assign(settingDefaults(def), (state && state.settings) || {});
+      def.settings_ = Object.assign(settingDefaults(def), pluginSettings(state && state.settings));
       def.store = createStore(def, state && state.data);
       def.http = createHttp(def);
       def.chatHttp = createChatHttp(def);
@@ -1135,7 +1157,7 @@
     updateSettings(key, settings) {
       const entry = sources[key];
       if (!entry) return;
-      entry.def.settings_ = Object.assign(settingDefaults(entry.def), settings || {});
+      entry.def.settings_ = Object.assign(settingDefaults(entry.def), pluginSettings(settings));
       if (typeof entry.def.onSettingsChanged === 'function') {
         entry.ready = Promise.resolve(entry.def.onSettingsChanged()).catch(() => {});
       }

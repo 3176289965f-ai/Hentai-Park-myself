@@ -225,7 +225,7 @@
     {
       "key": "jm",
       "name": "禁漫天堂",
-      "version": "0.0.13",
+      "version": "0.0.14",
       "type": "comic",
       "category": "doujin",
       "file": "jm.js",
@@ -355,7 +355,7 @@
     {
       "key": "pornhub",
       "name": "Pornhub",
-      "version": "0.0.13",
+      "version": "0.0.14",
       "type": "video",
       "category": "adult",
       "file": "pornhub.js",
@@ -375,7 +375,7 @@
     {
       "key": "xhamster",
       "name": "xHamster",
-      "version": "0.0.2",
+      "version": "0.0.3",
       "type": "video",
       "category": "adult",
       "file": "xhamster.js",
@@ -415,7 +415,7 @@
     {
       "key": "thumbzilla",
       "name": "Thumbzilla",
-      "version": "0.0.11",
+      "version": "0.0.12",
       "type": "video",
       "category": "adult",
       "file": "thumbzilla.js",
@@ -625,7 +625,7 @@
     {
       "key": "cam4",
       "name": "CAM4",
-      "version": "0.0.9",
+      "version": "0.0.10",
       "type": "video",
       "category": "live",
       "file": "cam4.js",
@@ -824,7 +824,7 @@
       "key": "book18",
       "name": "色文网",
       "description": "中文长篇与短篇小说，支持推荐、搜索、目录和正文阅读",
-      "version": "0.0.11",
+      "version": "0.0.12",
       "type": "novel",
       "category": "novel",
       "file": "book18.js",
@@ -864,7 +864,7 @@
       "key": "lushstories",
       "name": "Lush Stories",
       "description": "英文小说社区，支持推荐、搜索与正文阅读",
-      "version": "0.0.8",
+      "version": "0.0.9",
       "type": "novel",
       "category": "novel",
       "file": "lushstories.js",
