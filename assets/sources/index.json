@@ -921,6 +921,16 @@
       "minAppVersion": "0.13.6"
     },
     {
+      "key": "shuishi",
+      "name": "睡时游戏站",
+      "version": "0.0.1",
+      "minAppVersion": "0.13.6",
+      "type": "game",
+      "category": "game",
+      "file": "shuishi.js",
+      "description": "游戏资源推荐、更新与搜索；下载需在原站完成验证"
+    },
+    {
       "key": "cycg",
       "name": "次元茶馆",
       "version": "0.0.14",
