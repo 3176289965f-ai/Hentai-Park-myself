@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 
-const rawBase = 'https://raw.githubusercontent.com/drdon1234/Hentai-Park';
+const rawBase = 'https://raw.githubusercontent.com/twobirdsfly/Hentai-Park';
 const matches = (pattern, value) => typeof value === 'string' && pattern.exec(value)?.[0] === value;
 export const isSourceKey = value => matches(/^[A-Za-z0-9_-]+$/, value) && value.length <= 100 && value !== '_app';
 export const isSha256 = value => matches(/^[a-fA-F0-9]{64}$/, value);
