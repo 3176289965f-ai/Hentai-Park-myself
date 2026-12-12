@@ -12,7 +12,7 @@ La versión en chino simplificado de este documento es la de referencia. Las reg
 
 ### Entorno
 
-- Los plugins se ejecutan en un WebView sin interfaz dentro de la app, con JS moderno y `DOMParser`. La capa nativa aporta criptografía, cookies y HTTP nativo; el HTTP nativo no tiene restricciones CORS, mientras que la red del navegador y los medios siguen sus propias reglas, descritas más abajo.
+- Los plugins se ejecutan en su propio motor JS dentro de la app (QuickJS integrado en el núcleo en Android y Apple, QuickJS en un subproceso del servidor en Web, un WebView2 sin interfaz en Windows), con JS moderno y `DOMParser`. La capa nativa aporta criptografía, cookies y HTTP nativo; el HTTP nativo no tiene restricciones CORS, mientras que la red del navegador y los medios siguen sus propias reglas, descritas más abajo.
 - El entorno de un plugin arranca la primera vez que se usa el sitio y se libera tras unos 5 minutos de inactividad o cuando hay más de 6 en marcha. Los manifests se guardan en caché por «SHA-256 del script + versión del entorno», así que abrir la app no ejecuta plugins. No supongas que un plugin está en marcha nada más arrancar la app.
 - El mismo entorno ([`assets/runtime/park_runtime.js`](../../../assets/runtime/park_runtime.js)) funciona en Node, de modo que puedes probar contra sitios reales mientras desarrollas. El host de Node es una herramienta de desarrollo, no un entorno aislado para scripts no fiables.
 
@@ -268,7 +268,7 @@ media: { mode: 'native', scope: 'session', origin: 'https://example.com' },
 
 ### Aislamiento y seguridad
 
-- Cada plugin se ejecuta en su **propio** entorno JS (su propio WebView sin interfaz), así que no ve las variables globales de los demás; el puente nativo sabe qué entorno lo llama, por lo que un script no puede hacerse pasar por otro plugin.
+- Cada plugin se ejecuta en su **propio** entorno JS (su propio motor QuickJS en Android, Apple y Web; su propio WebView2 sin interfaz en Windows), así que no ve las variables globales de los demás; el puente nativo sabe qué entorno lo llama, por lo que un script no puede hacerse pasar por otro plugin.
 - Cada plugin tiene su **propio almacén de cookies**: sus solicitudes solo llevan y guardan sus cookies.
 - Las cookies Secure nunca se envían por HTTP. Abrir páginas de verificación e importar cookies del navegador se comprueba contra los `domains` del plugin instalado, conservando los atributos de seguridad y la caducidad disponibles. Borrar las cookies de un sitio o desinstalarlo también cierra su sesión del navegador y borra sus cookies del navegador; esas cookies las comparte el sistema, así que los plugins que declaren el mismo sitio se ven afectados por esa limpieza.
 - `domains` declara a qué sitios pertenece un plugin (dominios registrables, con subdominios). Solo las cookies de esos sitios se sincronizan con el navegador integrado (compartido por la verificación de Cloudflare y el inicio de sesión web), y `network.origin` en modo navegador debe pertenecer a ellos. Si falta, se deduce de `homepage`, `network.origin` y `account.cookieUrl/loginUrl`.

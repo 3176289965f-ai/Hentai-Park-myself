@@ -12,7 +12,7 @@ The Simplified Chinese version of this document is authoritative. Site rules sta
 
 ### Runtime environment
 
-- Plugins run in a headless WebView inside the app, with modern JS and `DOMParser`. The native layer provides crypto, cookies and native HTTP; native HTTP has no CORS restrictions, while browser networking and media follow their own rules below.
+- Plugins run in their own JS engine inside the app (embedded QuickJS in the core on Android and Apple, QuickJS in a server-side subprocess on Web, a headless WebView2 on Windows), with modern JS and `DOMParser`. The native layer provides crypto, cookies and native HTTP; native HTTP has no CORS restrictions, while browser networking and media follow their own rules below.
 - A plugin's runtime starts the first time the site is used and is released after about 5 idle minutes, or when more than 6 are running. Manifests are cached by "script SHA-256 + runtime version", so launching the app doesn't run plugins. Don't assume a plugin is running as soon as the app starts.
 - The same runtime ([`assets/runtime/park_runtime.js`](../../../assets/runtime/park_runtime.js)) also runs in Node, so you can smoke-test against real sites while developing. The Node host is a development tool, not a security sandbox for untrusted scripts.
 
@@ -268,7 +268,7 @@ media: { mode: 'native', scope: 'session', origin: 'https://example.com' },
 
 ### Isolation and security
 
-- Each plugin runs in its **own** JS environment (its own headless WebView), so plugins can't see each other's globals; the native bridge knows which environment called it, so a script can't impersonate another plugin.
+- Each plugin runs in its **own** JS environment (its own QuickJS engine on Android, Apple and Web; its own headless WebView2 on Windows), so plugins can't see each other's globals; the native bridge knows which environment called it, so a script can't impersonate another plugin.
 - Each plugin has its **own cookie jar**: its requests carry and store only its own cookies.
 - Secure cookies are never sent over HTTP. Opening verification pages and importing browser cookies are checked against the installed plugin's `domains`, keeping available security attributes and expiry. Clearing a site's cookies or uninstalling also closes its browser session and clears that site's browser cookies; browser cookies are shared by the system, so plugins declaring the same site are affected by that clean-up.
 - `domains` declares which sites a plugin belongs to (registrable domains, subdomains included). Only these sites' cookies sync with the built-in browser (shared by Cloudflare verification and web sign-in), and `network.origin` in browser mode must belong to them. If omitted, they're derived from `homepage`, `network.origin` and `account.cookieUrl/loginUrl`.
