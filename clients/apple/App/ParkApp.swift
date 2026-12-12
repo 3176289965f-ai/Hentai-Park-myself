@@ -1033,8 +1033,14 @@ private extension UIWindow {
                 Button(tr("重试")) { retry += 1 }
                 Spacer()
             } else if readingSettings?.effective == .vertical, let images, count > 0 {
-                ComicPageStrip(session: session, images: images, appearance: appearance, count: count, initial: current, jump: scrollTarget, tr: tr,
-                               original: { originalSelection = OriginalSelection(id: $0) }) { index in
+                ComicPageStrip(session: session, images: images, appearance: appearance, count: count, aspects: pageAspects,
+                               initial: current, jump: scrollTarget, tr: tr,
+                               original: { originalSelection = OriginalSelection(id: $0) },
+                               measured: { page, aspect in
+                                   if pageAspects.indices.contains(Int(page)), pageAspects[Int(page)] == 0 {
+                                       pageAspects[Int(page)] = aspect
+                                   }
+                               }) { index in
                     if let requested, scrollTarget != nil, index != requested { return }
                     if current != index && requested != index { turn(index, scroll: false) }
                 }.background(readerBackground)
@@ -1321,47 +1327,98 @@ private struct ComicContentTop: PreferenceKey {
     let images: ChapterImages
     let appearance: ComicAppearance?
     let count: Int32
+    let aspects: [Double]
     let initial: Int32
     let jump: Int32?
     let tr: (String) -> String
     let original: (Int32) -> Void
+    let measured: (Int32, Double) -> Void
     let visible: (Int32) -> Void
     @State private var initialized = false
     @State private var aligningTo: Int32?
+    @State private var openingAspect: Double?
 
     @State private var lastTop: CGFloat?
+    /// Aspects of decoded pages, which differ from the source's sizes when white margins are cropped.
+    @State private var loaded = [Int: Double]()
     @Namespace private var viewport
+    @Environment(\.displayScale) private var displayScale
     private var gap: CGFloat { CGFloat(appearance?.gap ?? 0) }
 
-    fileprivate static func visiblePage(top: CGFloat, height: CGFloat, gap: CGFloat,
-                                    count: Int32, waitingFor target: Int32?) -> Int32? {
-        let stride = height + gap
-        guard height > 0, stride > 0, top.isFinite, count > 0 else { return nil }
-        if let target {
-            guard abs(top + CGFloat(target) * stride) <= 2 else { return nil }
-            return target
-        }
-        let offset = min(max(-top / stride, 0), CGFloat(count - 1))
-        return Int32(offset.rounded())
+    private func knownAspect(_ index: Int) -> Double? {
+        guard aspects.indices.contains(index), aspects[index].isFinite, aspects[index] > 0 else { return nil }
+        return aspects[index]
     }
 
-    private func align(_ page: Int32, height: CGFloat, using reader: ScrollViewProxy) {
-        if let lastTop {
-            aligningTo = abs(lastTop + CGFloat(page) * (height + gap)) <= 2 ? nil : page
-        } else {
-            aligningTo = page == 0 ? nil : page
+    // initial follows the current page. Keep the placeholder stable throughout a reading session.
+    private var placeholderAspect: Double { openingAspect ?? knownAspect(Int(initial)) ?? 0.72 }
+
+    private func pageHeight(_ n: Int, width: CGFloat) -> CGFloat {
+        width / CGFloat(loaded[n] ?? knownAspect(n) ?? placeholderAspect)
+    }
+
+    /// Start of every page in the content, followed by the content height.
+    private func layout(width: CGFloat) -> [CGFloat] {
+        var result = [CGFloat]()
+        var y: CGFloat = 0
+        for n in 0..<Int(count) {
+            result.append(y)
+            y += pageHeight(n, width: width) + gap
         }
-        reader.scrollTo(Int(page), anchor: .center)
+        result.append(max(y - gap, 0))
+        return result
+    }
+
+    fileprivate static func scrollOffset(of page: Int32, tops: [CGFloat], viewport: CGFloat) -> CGFloat {
+        guard tops.count > 1 else { return 0 }
+        let start = tops[min(max(Int(page), 0), tops.count - 2)]
+        return min(start, max(tops[tops.count - 1] - viewport, 0))
+    }
+
+    fileprivate static func visiblePage(top: CGFloat, tops: [CGFloat], viewport: CGFloat,
+                                        waitingFor target: Int32?) -> Int32? {
+        guard viewport > 0, tops.count > 1, top.isFinite else { return nil }
+        if let target {
+            guard abs(top + scrollOffset(of: target, tops: tops, viewport: viewport)) <= 2 else { return nil }
+            return target
+        }
+        let last = tops.count - 2
+        let content = tops[last + 1]
+        if content > viewport, -top + viewport >= content - 2 { return Int32(last) }
+        let line = -top + viewport * 0.1
+        var low = 0, high = last
+        while low < high {
+            let middle = (low + high + 1) / 2
+            if tops[middle] <= line { low = middle } else { high = middle - 1 }
+        }
+        return Int32(low)
+    }
+
+    private func align(_ page: Int32, tops: [CGFloat], height: CGFloat, using reader: ScrollViewProxy) {
+        let offset = Self.scrollOffset(of: page, tops: tops, viewport: height)
+        if let lastTop {
+            aligningTo = abs(lastTop + offset) <= 2 ? nil : page
+        } else {
+            aligningTo = offset == 0 ? nil : page
+        }
+        reader.scrollTo(Int(page), anchor: .top)
     }
 
     var body: some View {
         GeometryReader { area in
+            let tops = layout(width: area.size.width)
             ScrollViewReader { reader in
                 ScrollView {
                     LazyVStack(spacing: gap) {
                         ForEach(0..<Int(count), id: \.self) { n in
-                            ComicStripImage(session: session, chapter: images, index: Int32(n), tr: tr, appearance: appearance)
-                                .frame(width: area.size.width, height: area.size.height)
+                            ComicStripImage(session: session, chapter: images, index: Int32(n), tr: tr, appearance: appearance,
+                                            measured: { aspect in
+                                                if loaded[n] != aspect { loaded[n] = aspect }
+                                                measured(Int32(n), aspect)
+                                            },
+                                            // Rounded up to 256 px so resizing a window does not re-decode on every frame.
+                                            fitWidth: area.size.width > 0 ? Int((area.size.width * displayScale / 256).rounded(.up)) * 256 : nil)
+                                .frame(width: area.size.width, height: pageHeight(n, width: area.size.width))
                                 .accessibilityIdentifier("reader-page-" + String(n + 1))
                                 .contentShape(Rectangle()).contextMenu {
                                     Button(tr("第 {value0} 页").replacingOccurrences(of: "{value0}", with: String(n + 1))) { original(Int32(n)) }
@@ -1376,21 +1433,28 @@ private struct ComicContentTop: PreferenceKey {
                 .coordinateSpace(name: viewport)
                 .accessibilityIdentifier("reader-scroll-viewport")
                 .onAppear {
+                    if openingAspect == nil { openingAspect = placeholderAspect }
                     initialized = true
-                    align(initial, height: area.size.height, using: reader)
+                    align(initial, tops: tops, height: area.size.height, using: reader)
                 }
                 .onChange(of: jump) { value in
                     if let value {
-                        align(value, height: area.size.height, using: reader)
+                        align(value, tops: tops, height: area.size.height, using: reader)
                     }
                 }
                 .onChange(of: area.size) { _ in
-                    align(aligningTo ?? jump ?? initial, height: area.size.height, using: reader)
+                    align(aligningTo ?? jump ?? initial, tops: tops, height: area.size.height, using: reader)
                 }
                 .onChange(of: gap) { _ in
-                    align(aligningTo ?? jump ?? initial, height: area.size.height, using: reader)
+                    align(aligningTo ?? jump ?? initial, tops: tops, height: area.size.height, using: reader)
                 }
-                .modifier(ComicScrollProgress(height: area.size.height, gap: gap, count: count,
+                .onChange(of: aspects) { _ in
+                    if let aligningTo { align(aligningTo, tops: tops, height: area.size.height, using: reader) }
+                }
+                .onChange(of: loaded) { _ in
+                    if let aligningTo { align(aligningTo, tops: tops, height: area.size.height, using: reader) }
+                }
+                .modifier(ComicScrollProgress(tops: tops, height: area.size.height,
                                               initialized: initialized, aligningTo: $aligningTo,
                                               lastTop: $lastTop, visible: visible))
             }
@@ -1399,9 +1463,8 @@ private struct ComicContentTop: PreferenceKey {
 }
 
 @MainActor private struct ComicScrollProgress: ViewModifier {
+    let tops: [CGFloat]
     let height: CGFloat
-    let gap: CGFloat
-    let count: Int32
     let initialized: Bool
     @Binding var aligningTo: Int32?
     @Binding var lastTop: CGFloat?
@@ -1413,8 +1476,8 @@ private struct ComicContentTop: PreferenceKey {
         if #available(iOS 18, *) {
             content
                 .onScrollGeometryChange(for: Int32.self) { geometry in
-                    ComicPageStrip.visiblePage(top: -geometry.visibleRect.minY, height: height,
-                                               gap: gap, count: count, waitingFor: nil) ?? 0
+                    ComicPageStrip.visiblePage(top: -geometry.visibleRect.minY, tops: tops,
+                                               viewport: height, waitingFor: nil) ?? 0
                 } action: { _, page in
                     if initialized && userScrolling { visible(page) }
                 }
@@ -1422,7 +1485,7 @@ private struct ComicContentTop: PreferenceKey {
                     let following = phase == .interacting || phase == .decelerating
                     if initialized, following || userScrolling,
                        let page = ComicPageStrip.visiblePage(top: -context.geometry.visibleRect.minY,
-                                                            height: height, gap: gap, count: count, waitingFor: nil) {
+                                                            tops: tops, viewport: height, waitingFor: nil) {
                         aligningTo = nil
                         visible(page)
                     }
@@ -1435,11 +1498,16 @@ private struct ComicContentTop: PreferenceKey {
     }
 
     private func measured(_ content: Content) -> some View {
-        content.onPreferenceChange(ComicContentTop.self) { top in
+        content.task(id: aligningTo) {
+            // Lazy stacks can settle outside the tolerance. Resume tracking on the next scroll.
+            guard let target = aligningTo else { return }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            if !Task.isCancelled && aligningTo == target { aligningTo = nil }
+        }.onPreferenceChange(ComicContentTop.self) { top in
             lastTop = top
             guard initialized, let top,
-                  let page = ComicPageStrip.visiblePage(top: top, height: height, gap: gap,
-                                                       count: count, waitingFor: aligningTo) else { return }
+                  let page = ComicPageStrip.visiblePage(top: top, tops: tops, viewport: height,
+                                                       waitingFor: aligningTo) else { return }
             aligningTo = nil
             visible(page)
         }
@@ -1453,6 +1521,8 @@ private struct ComicContentTop: PreferenceKey {
     let tr: (String) -> String
     let appearance: ComicAppearance?
     var measured: ((Double) -> Void)? = nil
+    /// Target width in pixels for the vertical strip; nil keeps the long-edge bound used by paged layouts.
+    var fitWidth: Int? = nil
     @State private var pixels: CGImage?
     @State private var failed = false
     @State private var attempt = 0
@@ -1461,11 +1531,13 @@ private struct ComicContentTop: PreferenceKey {
             if let pixels { ReaderArtwork(image: pixels, appearance: appearance) }
             else if failed { Button(tr("重试")) { attempt += 1 } }
             else { ProgressView() }
-        }.task(id: "\(attempt)-\(appearance?.crop == true)") {
+        }.task(id: "\(attempt)-\(appearance?.crop == true)-\(fitWidth ?? 0)") {
             failed = false
             do {
                 let asset = try await session.pageImage(chapter, index: index, crop: appearance?.crop == true)
-                let image = try await decodedPage(asset, maxSize: 4096)
+                let image: CGImage
+                if let fitWidth { image = try await decodedPage(asset, fitWidth: fitWidth) }
+                else { image = try await decodedPage(asset, maxSize: 4096) }
                 try Task.checkCancellation()
                 measured?(Double(image.width) / Double(image.height))
                 pixels = image
@@ -1480,6 +1552,29 @@ func decodedPage(_ asset:PageImage,maxSize:Int) async throws -> CGImage {
             try thumbnail(at: URL(fileURLWithPath: try asset.path()), maxSize: maxSize)
         }
     }.value
+}
+
+/// Decodes a vertical-strip page at the given pixel width, never upscaling and capping the total pixels.
+func decodedPage(_ asset: PageImage, fitWidth width: Int) async throws -> CGImage {
+    try await Task.detached {
+        try withExtendedLifetime(asset) { () throws -> CGImage in
+            let url = URL(fileURLWithPath: try asset.path())
+            return try thumbnail(at: url, maxSize: stripPixelSize(at: url, width: width))
+        }
+    }.value
+}
+
+private func stripPixelSize(at url: URL, width: Int) -> Int {
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+          var w = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+          var h = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+          w > 0, h > 0 else { return 4096 }
+    if let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue, (5...8).contains(orientation) {
+        swap(&w, &h)
+    }
+    let scale = min(1, Double(max(width, 1)) / w, (4096.0 * 4096 / (w * h)).squareRoot())
+    return max(1, Int(max(w, h) * scale))
 }
 
 func thumbnail(at url: URL, maxSize: Int) throws -> CGImage {
