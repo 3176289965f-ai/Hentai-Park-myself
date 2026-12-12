@@ -197,6 +197,8 @@ return { browser: {
 
 站点设置中的 `siteUserAgent`、`siteRequestHeaders` 和 `siteCookieImport` 由客户端保留。插件无需声明这些字段，也不能通过 `this.config` 读取它们。
 
+Android 浏览器请求会应用支持的站点自定义请求头，并拒绝自动重定向，避免将请求头带到其他来源。浏览器禁止脚本设置的请求头会产生配置错误。站点窗口只在首次导航附加这些请求头，带自定义头的跨主机重定向会被阻止。
+
 `feeds[].options`、`searchFilters`、`settings` 使用同一种格式：
 
 ```js
@@ -521,6 +523,8 @@ async textChapter(id, chapterId) {
 ### 在线游戏: `onlineGame`
 
 在线游戏插件声明 `type: 'game', category: 'onlineGame'`，作品填写 `mediaKind: 'game'`。`onlineGame(workId)` 在用户开始游玩时返回 `{kind: 'html', url, storageId?, navigationDomains?}`；Flash 返回 `{kind: 'flash', url, player, storageId?}`，其中 `url` 为 SWF，`player` 为同主机 Ruffle 脚本。地址必须是无凭据的 HTTPS，使用 443 端口。`storageId` 是站点内稳定的作品标识，省略时使用 workId；不得包含凭据。
+
+Web 可通过可选的 `resourceDomains` 声明最多 32 个游戏子资源域名。该列表仅授权加载资源，主页面和 iframe 继续使用既有的导航权限。
 
 
 ### 游戏：`gameResources` / `resolveGameResource`

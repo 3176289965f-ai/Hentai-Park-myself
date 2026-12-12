@@ -163,6 +163,8 @@ return { browser: {
 
 `siteUserAgent`、`siteRequestHeaders`、`siteCookieImport` はクライアントの予約キーです。プラグインがこれらのサイト設定を宣言する必要はなく、`this.config` から読み取ることもできません。
 
+Android のブラウザー要求は対応するサイトのカスタムヘッダーを適用し、別オリジンへの漏出を防ぐため自動リダイレクトを拒否します。ブラウザーが禁止するヘッダーは設定エラーになります。サイト画面では最初のナビゲーションにのみヘッダーを付け、カスタムヘッダーがある場合は別ホストへのリダイレクトをブロックします。
+
 `feeds[].options`、`searchFilters`、`settings` は同じ形式です。
 
 ```js
@@ -445,6 +447,8 @@ async textChapter(id, chapterId) {
 ### オンラインゲーム: `onlineGame`
 
 オンラインゲームのプラグインは `type: 'game', category: 'onlineGame'` を宣言し、作品に `mediaKind: 'game'` を指定します。プレイ時の `onlineGame(workId)` は `{kind: 'html', url, storageId?}` を返します。Flash は `{kind: 'flash', url, player, storageId?}` とし、SWF と同じホストの Ruffle スクリプトを指定します。URL は認証情報のない HTTPS の 443 番ポートに限定します。`storageId` はサイト内の安定した作品 ID で、省略時は workId を使い、認証情報を含めません。
+
+Web では、任意の `resourceDomains` にゲームのサブリソース用ドメインを最大 32 件指定できます。メイン文書と iframe には既存のナビゲーション権限が引き続き適用されます。
 
 
 ### ゲーム：`gameResources` / `resolveGameResource`

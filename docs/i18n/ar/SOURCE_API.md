@@ -165,6 +165,8 @@ return { browser: {
 
 يحتفظ العميل بالمفاتيح `siteUserAgent` و`siteRequestHeaders` و`siteCookieImport`. لا تصرّح الإضافات بهذه الإعدادات ولا يمكنها قراءتها عبر `this.config`.
 
+تطبق طلبات المتصفح على Android ترويسات الموقع المخصصة المدعومة وترفض إعادة التوجيه التلقائية لمنع تسربها إلى مصدر آخر. تؤدي الترويسات التي يحظرها المتصفح إلى خطأ في الإعدادات. تضيف نافذة الموقع الترويسات إلى التنقل الأول فقط وتحظر إعادة التوجيه إلى مضيف آخر عند وجود ترويسات مخصصة.
+
 تستخدم `feeds[].options` و`searchFilters` و`settings` الصيغة نفسها:
 
 ```js
@@ -436,6 +438,8 @@ async textChapter(id, chapterId) {
 ### ألعاب عبر الإنترنت: `onlineGame`
 
 تعلن إضافات الألعاب عبر الإنترنت `type: 'game', category: 'onlineGame'` وتحدد الأعمال `mediaKind: 'game'`. عند اللعب تعيد `onlineGame(workId)` القيمة `{kind: 'html', url, storageId?}`؛ ولـ Flash تعيد `{kind: 'flash', url, player, storageId?}` مع SWF وسكربت Ruffle على المضيف نفسه. يجب أن تستخدم العناوين HTTPS والمنفذ 443 بلا بيانات اعتماد. `storageId` معرّف ثابت للعبة في الموقع، ويستخدم workId عند حذفه، ولا يتضمن بيانات اعتماد.
+
+على الويب، يمكن للقائمة الاختيارية `resourceDomains` تحديد ما يصل إلى 32 نطاقًا لموارد اللعبة الفرعية. تظل أذونات التنقل الحالية سارية على المستند الرئيسي وإطارات iframe.
 
 
 ### الألعاب: `gameResources` / `resolveGameResource`

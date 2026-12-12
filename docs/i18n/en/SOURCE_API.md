@@ -163,6 +163,8 @@ Sources that allow anonymous access but require login for recommendations declar
 
 The client reserves `siteUserAgent`, `siteRequestHeaders`, and `siteCookieImport`. Plugins do not declare these site settings and cannot read them through `this.config`.
 
+Android browser requests apply supported custom site headers and reject automatic redirects to prevent header leakage to other origins. Headers forbidden by the browser cause a configuration error. Site windows attach these headers to the initial navigation only and block cross-host redirects when custom headers are present.
+
 `feeds[].options`, `searchFilters` and `settings` share one format:
 
 ```js
@@ -445,6 +447,8 @@ async textChapter(id, chapterId) {
 ### Online games: `onlineGame`
 
 Online game plugins declare `type: 'game', category: 'onlineGame'`; works set `mediaKind: 'game'`. On play, `onlineGame(workId)` returns `{kind: 'html', url, storageId?}`; Flash returns `{kind: 'flash', url, player, storageId?}`, with a SWF URL and a Ruffle script on the same host. URLs must use HTTPS on port 443 without credentials. `storageId` is the stable site-specific game identity, falling back to workId, and must not contain credentials.
+
+On Web, the optional `resourceDomains` array can list up to 32 domains for game subresources. The existing navigation permissions still apply to the main document and iframes.
 
 
 ### Games: `gameResources` / `resolveGameResource`

@@ -163,6 +163,8 @@ Las fuentes que permiten acceso anónimo pero requieren iniciar sesión para las
 
 El cliente reserva `siteUserAgent`, `siteRequestHeaders` y `siteCookieImport`. Los complementos no declaran estos ajustes ni pueden leerlos mediante `this.config`.
 
+En Android, las solicitudes del navegador aplican las cabeceras personalizadas compatibles y rechazan las redirecciones automáticas para evitar filtrarlas a otros orígenes. Las cabeceras prohibidas por el navegador producen un error de configuración. Las ventanas del sitio solo las añaden a la navegación inicial y bloquean las redirecciones a otro host cuando hay cabeceras personalizadas.
+
 `feeds[].options`, `searchFilters` y `settings` comparten formato:
 
 ```js
@@ -445,6 +447,8 @@ async textChapter(id, chapterId) {
 ### Juegos en línea: `onlineGame`
 
 Los plugins de juegos en línea declaran `type: 'game', category: 'onlineGame'` y las obras usan `mediaKind: 'game'`. Al jugar, `onlineGame(workId)` devuelve `{kind: 'html', url, storageId?}`; para Flash devuelve `{kind: 'flash', url, player, storageId?}` con un SWF y un script Ruffle del mismo host. Las URL deben ser HTTPS en el puerto 443 y no contener credenciales. `storageId` es la identidad estable del juego en el sitio; si se omite se usa workId y no debe incluir credenciales.
+
+En Web, la lista opcional `resourceDomains` admite hasta 32 dominios para los subrecursos del juego. Los permisos de navegación vigentes se siguen aplicando al documento principal y a los iframes.
 
 
 ### Juegos: `gameResources` / `resolveGameResource`

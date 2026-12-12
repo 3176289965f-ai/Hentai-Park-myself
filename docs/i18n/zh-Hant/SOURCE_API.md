@@ -163,6 +163,8 @@ return { browser: {
 
 站點設定中的 `siteUserAgent`、`siteRequestHeaders` 和 `siteCookieImport` 由用戶端保留。外掛無需宣告這些欄位，也無法透過 `this.config` 讀取它們。
 
+Android 瀏覽器請求會套用支援的站點自訂請求標頭，並拒絕自動重新導向，避免標頭洩漏至其他來源。瀏覽器禁止腳本設定的標頭會產生設定錯誤。站點視窗只在首次導覽附加這些標頭，帶有自訂標頭的跨主機重新導向會遭到阻擋。
+
 `feeds[].options`、`searchFilters`、`settings` 使用同一種格式：
 
 ```js
@@ -434,6 +436,8 @@ async textChapter(id, chapterId) {
 ### 線上遊戲: `onlineGame`
 
 線上遊戲外掛宣告 `type: 'game', category: 'onlineGame'`，作品填寫 `mediaKind: 'game'`。使用者開始遊玩時，`onlineGame(workId)` 回傳 `{kind: 'html', url, storageId?}`；Flash 回傳 `{kind: 'flash', url, player, storageId?}`，`url` 是 SWF，`player` 是同主機的 Ruffle 腳本。網址須為不含憑證、使用 443 埠的 HTTPS。`storageId` 是站點內穩定的作品識別碼；省略時使用 workId，不得包含憑證。
+
+Web 可透過選填的 `resourceDomains` 宣告最多 32 個遊戲子資源網域。此清單僅授權載入資源，主頁面與 iframe 繼續使用既有的導覽權限。
 
 
 ### 遊戲：`gameResources` / `resolveGameResource`
