@@ -163,6 +163,8 @@ return { browser: {
 
 `siteUserAgent`, `siteRequestHeaders`, `siteCookieImport`는 클라이언트의 예약 키입니다. 플러그인은 이 사이트 설정을 선언하지 않으며 `this.config`로 값을 읽을 수 없습니다.
 
+Android 브라우저 요청은 지원되는 사이트 사용자 지정 헤더를 적용하고 다른 출처로 헤더가 유출되지 않도록 자동 리디렉션을 거부합니다. 브라우저가 금지하는 헤더는 설정 오류로 처리합니다. 사이트 창은 최초 탐색에만 헤더를 추가하며 사용자 지정 헤더가 있으면 다른 호스트로의 리디렉션을 차단합니다.
+
 `feeds[].options`, `searchFilters`, `settings`는 같은 형식을 씁니다.
 
 ```js
@@ -434,6 +436,8 @@ async textChapter(id, chapterId) {
 ### 온라인 게임: `onlineGame`
 
 온라인 게임 플러그인은 `type: 'game', category: 'onlineGame'`을 선언하고 작품에 `mediaKind: 'game'`을 지정합니다. 실행 시 `onlineGame(workId)`는 `{kind: 'html', url, storageId?}`를 반환합니다. Flash는 `{kind: 'flash', url, player, storageId?}`로 SWF와 같은 호스트의 Ruffle 스크립트를 지정합니다. 주소는 인증 정보가 없는 HTTPS 443이어야 합니다. `storageId`는 사이트 내 고정 작품 ID이며 생략하면 workId를 사용하고 인증 정보를 포함하지 않습니다.
+
+웹에서는 선택 항목인 `resourceDomains`에 게임 하위 리소스용 도메인을 최대 32개 지정할 수 있습니다. 기본 문서와 iframe에는 기존 탐색 권한이 계속 적용됩니다.
 
 
 ### 게임: `gameResources` / `resolveGameResource`
